@@ -19,7 +19,9 @@
     const GRAVITY = 0.3;
     const MAX_FALL_SPEED = 4; // Increased from 2.5
     const SHOOT_SLOWDOWN = 1.5; // Increased from 0.4 - much stronger control
-    const FUEL_DRAIN_RATE = 0.05; // Reduced from 0.1
+    const FUEL_DRAIN_RATE = 0.05; // legacy base rate; actual rate comes from fuelDrainRate()
+    const FUEL_MARGIN = 1.3; // fuel lasts ~30% longer than a straight dive + escape
+    const PLANT_FRAMES = 120; // 2s at the fixed 60Hz step
     const SHOOT_FUEL_COST = 0.15; // Reduced from 0.3
     const FUEL_TANK_VALUE = 30;
 
@@ -28,7 +30,7 @@
         mode: 'menu', // menu, playing, descending, planting, escaping, won, gameover
         difficulty: 'medium',
         score: 0,
-        highScore: localStorage.getItem('cavernsHighScore') || 0,
+        highScore: parseInt(localStorage.getItem('cavernsHighScore'), 10) || 0,
         level: 1,
         sectionsComplete: 0
     };
@@ -67,6 +69,32 @@
     let touchRight = false;
     let touchShoot = false;
 
+    // Loop / lifecycle
+    let loop = null;              // ArcadeCommon fixed 60Hz step
+    let paused = false;
+    let plantTimer = 0;           // frames left in the planting phase
+    let controlsBound = false;
+    let unregisterHidden = null;
+    let currentDrainRate = FUEL_DRAIN_RATE;
+
+    // Fuel drain per fixed step, scaled to the cave length so every difficulty
+    // has a margin over a straight full-speed dive plus the escape climb.
+    function fuelDrainRate() {
+        const descentFrames = Math.max(1, cave.totalDepth - 200) / MAX_FALL_SPEED;
+        const escapeFrames = cave.totalDepth / 10;
+        return 100 / ((descentFrames + escapeFrames) * FUEL_MARGIN);
+    }
+
+    // End the run (win or lose) exactly once and persist the high score.
+    function finishGame(won) {
+        if (gameState.mode === 'won' || gameState.mode === 'gameover') return;
+        if (won) gameState.score += 1000;
+        gameState.mode = won ? 'won' : 'gameover';
+        const hs = window.ArcadeCommon.highScore('cavernsHighScore', gameState.score);
+        gameState.highScore = hs.best;
+        gameState.isNewHigh = hs.isNew;
+    }
+
     // Cave segment generation
     function generateCaveSegment(y, isReactor = false) {
         const baseWidth = CAVE_WIDTH;
@@ -98,6 +126,7 @@
         }
 
         cave.totalDepth = sectionsDepth;
+        currentDrainRate = fuelDrainRate();
 
         // Add fuel tanks throughout
         fuelTanks = [];
@@ -143,6 +172,9 @@
 
         bullets = [];
         explosions = [];
+        plantTimer = 0;
+        paused = false;
+        gameState.isNewHigh = false;
 
         initializeCave();
     }
@@ -216,11 +248,11 @@
         ship.x = Math.max(20, Math.min(GAME_WIDTH - 20, ship.x));
 
         // Fuel drain
-        ship.fuel = Math.max(0, ship.fuel - FUEL_DRAIN_RATE * dt);
+        ship.fuel = Math.max(0, ship.fuel - currentDrainRate * dt);
 
         // Check if out of fuel
         if (ship.fuel <= 0) {
-            gameState.mode = 'gameover';
+            finishGame(false);
         }
 
         // Ship moves down the screen, cave scrolls to keep ship centered
@@ -249,21 +281,15 @@
 
         // Check if reached reactor
         if (gameState.mode === 'descending' && cave.scrollOffset >= cave.totalDepth - 200) {
+            // Planting is counted in fixed steps (pauses with the game, and
+            // NEW/exit simply reset it — no stray timer can fire later)
             gameState.mode = 'planting';
-            setTimeout(() => {
-                gameState.mode = 'escaping';
-                createExplosion(GAME_WIDTH / 2, GAME_HEIGHT + cave.totalDepth);
-            }, 2000);
+            plantTimer = PLANT_FRAMES;
         }
 
         // Check if escaped
         if (gameState.mode === 'escaping' && cave.scrollOffset <= 0) {
-            gameState.mode = 'won';
-            gameState.score += 1000;
-            if (gameState.score > gameState.highScore) {
-                gameState.highScore = gameState.score;
-                localStorage.setItem('cavernsHighScore', gameState.highScore);
-            }
+            finishGame(true);
         }
     }
 
@@ -301,9 +327,8 @@
                 }
             });
 
-            // Check collision with cave walls
-            const bulletWorldY = bullet.y + cave.scrollOffset;
-            const segment = getCaveSegmentAtY(bulletWorldY);
+            // Check collision with cave walls (bullet.y is already world space)
+            const segment = getCaveSegmentAtY(bullet.y);
             if (segment) {
                 if (bullet.x < segment.leftWall || bullet.x > segment.rightWall) {
                     bullet.active = false;
@@ -357,7 +382,7 @@
                 createExplosion(enemy.x, enemyScreenY);
 
                 if (ship.health <= 0) {
-                    gameState.mode = 'gameover';
+                    finishGame(false);
                 }
             }
         });
@@ -417,7 +442,7 @@
             if (shipLeft < segment.leftWall || shipRight > segment.rightWall) {
                 ship.health -= 5;
                 if (ship.health <= 0) {
-                    gameState.mode = 'gameover';
+                    finishGame(false);
                 }
             }
         }
@@ -432,7 +457,39 @@
             checkCaveCollision();
         } else if (gameState.mode === 'planting') {
             updateExplosions(dt);
+            plantTimer -= dt;
+            if (plantTimer <= 0) {
+                gameState.mode = 'escaping';
+                createExplosion(GAME_WIDTH / 2, GAME_HEIGHT + cave.totalDepth);
+            }
         }
+    }
+
+    function isActiveMode() {
+        return gameState.mode === 'descending' || gameState.mode === 'escaping' || gameState.mode === 'planting';
+    }
+
+    function pauseGame() {
+        if (!isActiveMode()) return;
+        paused = true;
+        keys = {};
+        touchLeft = false;
+        touchRight = false;
+        touchShoot = false;
+    }
+
+    function drawPaused() {
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+        ctx.fillRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
+        const titleSize = Math.max(20, Math.min(36, GAME_WIDTH / 12));
+        const textSize = Math.max(14, Math.min(20, GAME_WIDTH / 22));
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#f7931e';
+        ctx.font = `bold ${titleSize}px Arial`;
+        ctx.fillText('PAUSED', GAME_WIDTH / 2, GAME_HEIGHT / 2 - titleSize * 0.4);
+        ctx.fillStyle = '#fff';
+        ctx.font = `${textSize}px Arial`;
+        ctx.fillText('Tap to resume', GAME_WIDTH / 2, GAME_HEIGHT / 2 + textSize * 1.2);
     }
 
     function draw() {
@@ -448,6 +505,7 @@
             drawGameOver();
         } else {
             drawGame();
+            if (paused) drawPaused();
         }
     }
 
@@ -780,7 +838,7 @@
         ctx.fillStyle = '#fff';
         ctx.font = `${textSize}px Arial`;
         ctx.fillText(`Score: ${gameState.score}`, GAME_WIDTH / 2, GAME_HEIGHT / 2);
-        ctx.fillText(`High: ${gameState.highScore}`, GAME_WIDTH / 2, GAME_HEIGHT / 2 + textSize * 1.5);
+        ctx.fillText(gameState.isNewHigh ? 'NEW HIGH SCORE!' : `High: ${gameState.highScore}`, GAME_WIDTH / 2, GAME_HEIGHT / 2 + textSize * 1.5);
 
         ctx.font = `${smallSize}px Arial`;
         ctx.fillStyle = '#f7931e';
@@ -803,23 +861,24 @@
         ctx.fillStyle = '#fff';
         ctx.font = `${textSize}px Arial`;
         ctx.fillText(`Score: ${gameState.score}`, GAME_WIDTH / 2, GAME_HEIGHT / 2);
-        ctx.fillText(`High: ${gameState.highScore}`, GAME_WIDTH / 2, GAME_HEIGHT / 2 + textSize * 1.5);
+        ctx.fillText(gameState.isNewHigh ? 'NEW HIGH SCORE!' : `High: ${gameState.highScore}`, GAME_WIDTH / 2, GAME_HEIGHT / 2 + textSize * 1.5);
 
         ctx.font = `${smallSize}px Arial`;
         ctx.fillStyle = '#f7931e';
         ctx.fillText('Tap NEW to play again', GAME_WIDTH / 2, GAME_HEIGHT / 2 + textSize * 3.5);
     }
 
-    // Game loop
-    let lastTime = 0;
-    function gameLoop(timestamp) {
-        const dt = Math.min((timestamp - lastTime) / 16.67, 2);
-        lastTime = timestamp;
-
-        update(dt);
-        draw();
-
-        gameLoopId = requestAnimationFrame(gameLoop);
+    // Game loop: fixed 60Hz step; dt = 1 means "one 60fps frame", which is
+    // what all the per-frame tuning (speeds, gravity, fuel) was written for.
+    function getLoop() {
+        if (!loop) {
+            loop = window.ArcadeCommon.fixedStep(function () {
+                if (!paused) update(1);
+            }, function () {
+                if (ctx) draw();
+            });
+        }
+        return loop;
     }
 
     // Event handlers
@@ -887,6 +946,10 @@
     }
 
     function handleClick(x, y) {
+        if (paused) {
+            paused = false;
+            return;
+        }
         if (gameState.mode === 'menu') {
             // Calculate button positions (must match drawMenu)
             const titleSize = Math.max(20, Math.min(36, GAME_WIDTH / 12));
@@ -932,14 +995,17 @@
         GAME_WIDTH = wrapperWidth;
         GAME_HEIGHT = wrapperHeight;
 
-        canvas.width = GAME_WIDTH;
-        canvas.height = GAME_HEIGHT;
+        // HiDPI backing store (dpr capped at 2); drawing stays in CSS pixels
+        ctx = window.ArcadeCommon.setupHiDPICanvas(canvas, GAME_WIDTH, GAME_HEIGHT);
 
         // Calculate scale factor based on original 600x700
         scaleFactor = Math.min(GAME_WIDTH / 600, GAME_HEIGHT / 700);
     }
 
     function setupHTMLControls() {
+        // Buttons are static in index.html: bind once, not on every launch
+        if (controlsBound) return;
+        controlsBound = true;
         const btnLeft = document.getElementById('cavernsBtnLeft');
         const btnRight = document.getElementById('cavernsBtnRight');
         const btnFire = document.getElementById('cavernsBtnFire');
@@ -989,7 +1055,10 @@
                 gameState.mode = 'menu';
                 gameState.difficulty = 'medium';
                 gameState.score = 0;
-                gameState.highScore = localStorage.getItem('cavernsHighScore') || 0;
+                gameState.highScore = parseInt(localStorage.getItem('cavernsHighScore'), 10) || 0;
+                gameState.isNewHigh = false;
+                paused = false;
+                plantTimer = 0;
 
                 // Disable text selection and context menu on canvas
                 canvas.style.userSelect = 'none';
@@ -1002,27 +1071,32 @@
                 canvas.addEventListener('mousemove', handleMouseMove);
                 canvas.addEventListener('mousedown', handleMouseDown);
                 canvas.addEventListener('mouseup', handleMouseUp);
-                canvas.addEventListener('touchstart', handleTouchStart);
-                canvas.addEventListener('touchend', handleTouchEnd);
-                canvas.addEventListener('touchmove', handleTouchMove);
+                canvas.addEventListener('touchstart', handleTouchStart, { passive: false });
+                canvas.addEventListener('touchend', handleTouchEnd, { passive: false });
+                canvas.addEventListener('touchmove', handleTouchMove, { passive: false });
                 window.addEventListener('resize', resizeCanvas);
 
                 resizeCanvas();
                 setupHTMLControls();
 
+                if (unregisterHidden) unregisterHidden();
+                unregisterHidden = window.ArcadeCommon.onHidden(pauseGame);
+
                 // Start game loop
-                lastTime = performance.now();
-                gameLoopId = requestAnimationFrame(gameLoop);
+                const l = getLoop();
+                l.stop();
+                l.start();
             });
         });
     }
 
     function exitCavernsOfMars() {
-        // Cancel game loop
-        if (gameLoopId) {
-            cancelAnimationFrame(gameLoopId);
-            gameLoopId = null;
-        }
+        // Stop game loop
+        if (loop) loop.stop();
+        if (unregisterHidden) { unregisterHidden(); unregisterHidden = null; }
+        gameState.mode = 'menu';
+        paused = false;
+        plantTimer = 0;
 
         // Remove event listeners
         if (canvas) {
@@ -1055,7 +1129,7 @@
     // Restart game from HTML button
     window.restartCaverns = function() {
         gameState.mode = 'menu';
-        resetGame();
+        resetGame(); // also clears planting countdown and pause
     };
 
     // Expose functions to window

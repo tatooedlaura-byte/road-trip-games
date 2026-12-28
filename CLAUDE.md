@@ -197,9 +197,19 @@ ctx.font = `bold ${fontSize}px Arial`;
 - [x] Galaga (v1.145.0) - FIRE/arrow buttons, dynamic sizing, scaled enemies/bullets
 - [x] Galaxian (v1.146.0) - FIRE/arrow buttons, dynamic sizing, scaled enemies/dive patterns
 - [x] Pac-Man (v1.148.0) - D-pad controls, dynamic sizing, ghost flash warning, help modal
+- [x] Joust - fullscreen layout, FLAP/◀▶ buttons (touchcancel-safe), DOM HUD/overlays, help modal, fixed 60Hz step, HiDPI, high score
+- [x] Qix - fullscreen layout, D-pad (latest press wins, touchcancel-safe), DOM HUD/overlays, help modal, fixed 60Hz step, HiDPI, offscreen grid, high score
+- [x] Snake - fullscreen layout, D-pad + swipe anywhere on board, board sized to screen, DOM overlays, help modal, HiDPI
+- Frogger / Breakout follow-up: fixed 60Hz step (ArcadeCommon.fixedStep), HiDPI, pause on visibilitychange ("Tap to resume"), help modal pauses, high scores, resize/orientationchange handling (Breakout)
+
+### Shared helpers (games/arcade-common.js)
+- `ArcadeCommon.setupHiDPICanvas(canvas, cssW, cssH)` → ctx (draw in CSS px; dpr capped at 2)
+- `ArcadeCommon.fixedStep(update, render)` → {start, stop}; write per-step physics assuming 60 steps/s
+- `ArcadeCommon.onHidden(cb)` → unregister fn; use it to pause and show a "Tap to resume" overlay
+- `ArcadeCommon.highScore(key, score)` → {best, isNew}
+- Bind listeners on static HTML buttons once (not every launch); use named keyboard handlers removed on exit
 
 ### Games Still Needing Mobile Update
-- [ ] Snake
 - [ ] Space Invaders
 - [ ] Tetris
 - [ ] Other arcade games in games/ folder

@@ -17,6 +17,29 @@
     let animationId;
     let keys = {};
 
+    // Slalom is a fixed course: N gates then a finish line
+    const SLALOM_GATES = 20;
+    let gatesSpawned = 0;
+    let finishLineY = null;   // screen y of the finish line once placed
+    let courseComplete = false;
+    let isNewRecord = false;
+    let gameOverAt = 0;
+
+    let loop = null;          // ArcadeCommon fixed 60Hz step
+    let controlsBound = false;
+    let unregisterHidden = null;
+
+    function getLoop() {
+        if (!loop) {
+            loop = window.ArcadeCommon.fixedStep(function () { update(); }, function () { draw(); });
+        }
+        return loop;
+    }
+
+    function stopLoop() {
+        if (loop) loop.stop();
+    }
+
     // Dynamic canvas sizing
     let CANVAS_WIDTH = 800;
     let CANVAS_HEIGHT = 600;
@@ -60,8 +83,8 @@
 
         CANVAS_WIDTH = w;
         CANVAS_HEIGHT = h;
-        gameCanvas.width = CANVAS_WIDTH;
-        gameCanvas.height = CANVAS_HEIGHT;
+        // HiDPI backing store (dpr capped at 2); drawing stays in CSS pixels
+        ctx = window.ArcadeCommon.setupHiDPICanvas(gameCanvas, CANVAS_WIDTH, CANVAS_HEIGHT);
 
         // Scale factor based on canvas size
         scaleFactor = Math.min(CANVAS_WIDTH / BASE_WIDTH, CANVAS_HEIGHT / BASE_HEIGHT);
@@ -76,6 +99,9 @@
         GATE_SPACING = Math.floor(200 * scaleFactor);
         GATE_WIDTH = Math.floor(120 * scaleFactor);
         POLE_HEIGHT = Math.floor(50 * scaleFactor);
+
+        // Resizing clears the canvas; repaint if the loop isn't running
+        if (gameState !== 'playing') draw();
     }
 
     // Skier object
@@ -146,6 +172,7 @@
 
     // Initialize game
     function initGame() {
+        stopLoop(); // never run two loops at once
         skier = createSkier();
         slopeSegments = [];
         trees = [];
@@ -155,6 +182,10 @@
         gatesPassed = 0;
         gatesMissed = 0;
         totalGates = 0;
+        gatesSpawned = 0;
+        finishLineY = null;
+        courseComplete = false;
+        isNewRecord = false;
         keys = {};
         currentScrollSpeed = BASE_SCROLL_SPEED;
         lastGateY = CANVAS_HEIGHT + 100; // Start gates below screen
@@ -175,17 +206,18 @@
         // Create initial gates for slalom mode
         if (gameMode === 'slalom') {
             const centerX = CANVAS_WIDTH / 2;
+            totalGates = SLALOM_GATES;
             for (let i = 0; i < 10; i++) {
                 const gateY = CANVAS_HEIGHT + 200 + i * GATE_SPACING;
                 const offset = (Math.random() - 0.5) * 100; // Vary gate positions
                 gates.push(createGate(centerX + offset, gateY));
-                totalGates++;
+                gatesSpawned++;
                 lastGateY = gateY;
             }
         }
 
         gameState = 'playing';
-        gameLoop();
+        getLoop().start();
     }
 
     // Track tree and rock spawning
@@ -357,15 +389,25 @@
             for (let gate of gates) {
                 gate.y -= currentScrollSpeed;
             }
+            // lastGateY tracks the newest gate's screen position
+            lastGateY -= currentScrollSpeed;
 
-            // Check if we need to spawn a new gate
-            if (lastGateY - gates[gates.length - 1].y < GATE_SPACING * 5) {
+            // Spawn the next gate once the newest one is on screen, until the course is complete
+            if (gatesSpawned < SLALOM_GATES && lastGateY < CANVAS_HEIGHT + GATE_SPACING) {
                 const centerX = CANVAS_WIDTH / 2;
                 const offset = (Math.random() - 0.5) * 120; // Vary gate positions
                 const newGateY = lastGateY + GATE_SPACING;
                 gates.push(createGate(centerX + offset, newGateY));
-                totalGates++;
+                gatesSpawned++;
                 lastGateY = newGateY;
+            }
+
+            // Place the finish line after the last gate
+            if (gatesSpawned >= SLALOM_GATES && finishLineY === null) {
+                finishLineY = lastGateY + GATE_SPACING * 1.5;
+            }
+            if (finishLineY !== null) {
+                finishLineY -= currentScrollSpeed;
             }
         }
 
@@ -418,6 +460,12 @@
 
                 return true; // Keep gate
             });
+
+            // Crossed the finish line: run complete
+            if (finishLineY !== null && skier.y + SKIER_HEIGHT / 2 >= finishLineY) {
+                finishCourse();
+                return;
+            }
         }
 
         // Check collisions with slope edges
@@ -480,23 +528,74 @@
 
         if (gameState === 'menu') {
             drawMenu();
-        } else if (gameState === 'playing') {
+        } else if (gameState === 'playing' || gameState === 'paused') {
             drawSlope();
             drawTrees();
             if (gameMode === 'slalom') {
+                drawFinishLine();
                 drawGates();
             }
             drawSkier();
             drawScore();
+            if (gameState === 'paused') drawPaused();
         } else if (gameState === 'gameOver') {
             drawSlope();
             drawTrees();
             if (gameMode === 'slalom') {
+                drawFinishLine();
                 drawGates();
             }
             drawSkier();
             drawGameOver();
         }
+    }
+
+    function drawFinishLine() {
+        if (finishLineY === null || finishLineY < -40 || finishLineY > CANVAS_HEIGHT + 40) return;
+        const seg = slopeSegments.find(sg => finishLineY >= sg.y && finishLineY < sg.y + SEGMENT_HEIGHT) || slopeSegments[0];
+        const left = seg ? seg.leftEdge : 0;
+        const right = seg ? seg.rightEdge : CANVAS_WIDTH;
+        const sq = Math.max(8, Math.floor(12 * scaleFactor));
+        for (let x = left, i = 0; x < right; x += sq, i++) {
+            for (let r = 0; r < 2; r++) {
+                ctx.fillStyle = (i + r) % 2 === 0 ? '#111' : '#fff';
+                ctx.fillRect(x, finishLineY - sq + r * sq, Math.min(sq, right - x), sq);
+            }
+        }
+        const fontSize = Math.max(14, Math.min(24, CANVAS_WIDTH / 20));
+        ctx.fillStyle = '#d63031';
+        ctx.font = `bold ${fontSize}px Arial`;
+        ctx.textAlign = 'center';
+        ctx.fillText('FINISH', (left + right) / 2, finishLineY - sq - 6);
+    }
+
+    function drawPaused() {
+        const titleSize = Math.max(24, Math.min(44, CANVAS_WIDTH / 12));
+        const textSize = Math.max(16, Math.min(26, CANVAS_WIDTH / 20));
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
+        ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#333';
+        ctx.font = `bold ${titleSize}px Arial`;
+        ctx.fillText('PAUSED', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - titleSize * 0.4);
+        ctx.fillStyle = '#2d5016';
+        ctx.font = `bold ${textSize}px Arial`;
+        ctx.fillText('Tap to resume', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + textSize * 1.2);
+    }
+
+    function pauseGame() {
+        if (gameState !== 'playing') return;
+        gameState = 'paused';
+        keys = {};
+        stopLoop();
+        draw();
+    }
+
+    function resumeGame() {
+        if (gameState !== 'paused') return;
+        keys = {};
+        gameState = 'playing';
+        getLoop().start();
     }
 
     // Draw slope
@@ -953,10 +1052,10 @@
         ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
         ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
 
-        ctx.fillStyle = '#d63031';
+        ctx.fillStyle = courseComplete ? '#00b894' : '#d63031';
         ctx.font = `bold ${titleSize}px Arial`;
         ctx.textAlign = 'center';
-        ctx.fillText('CRASHED!', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 80 * scaleFactor);
+        ctx.fillText(courseComplete ? 'FINISHED!' : 'CRASHED!', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 80 * scaleFactor);
 
         ctx.fillStyle = '#333';
         ctx.font = `${textSize}px Arial`;
@@ -964,7 +1063,7 @@
         if (gameMode === 'downhill') {
             ctx.fillText(`Distance: ${score}`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 20 * scaleFactor);
 
-            if (score > highScore) {
+            if (isNewRecord) {
                 ctx.fillStyle = '#00b894';
                 ctx.font = `bold ${smallSize}px Arial`;
                 ctx.fillText('NEW RECORD!', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 30 * scaleFactor);
@@ -979,10 +1078,15 @@
             ctx.font = `${smallSize}px Arial`;
             ctx.fillText(`Gates: ${gatesPassed}/${totalGates}`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 5 * scaleFactor);
 
-            if (gatesPassed === totalGates && gameTime < bestSlalomTime) {
+            if (isNewRecord) {
                 ctx.fillStyle = '#00b894';
                 ctx.font = `bold ${smallSize}px Arial`;
-                ctx.fillText('NEW BEST!', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 50 * scaleFactor);
+                ctx.fillText(`NEW BEST! ${bestSlalomTime.toFixed(1)}s`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 50 * scaleFactor);
+            } else if (!courseComplete) {
+                ctx.fillStyle = '#333';
+                ctx.font = `${smallSize * 0.9}px Arial`;
+                const bestTxt = bestSlalomTime < 999 ? `  Best: ${bestSlalomTime.toFixed(1)}s` : '';
+                ctx.fillText(`Did not finish${bestTxt}`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 50 * scaleFactor);
             } else if (bestSlalomTime < 999) {
                 ctx.fillStyle = '#333';
                 ctx.font = `${smallSize * 0.9}px Arial`;
@@ -997,41 +1101,53 @@
 
     // Game over
     function gameOver() {
+        if (gameState !== 'playing') return; // several collisions in one step
         gameState = 'gameOver';
+        gameOverAt = performance.now();
+        isNewRecord = false;
 
         if (gameMode === 'downhill') {
             if (score > highScore) {
                 highScore = score;
+                isNewRecord = true;
                 localStorage.setItem('downhillSkierHighScore', highScore.toString());
             }
-        } else if (gameMode === 'slalom') {
-            // Only count as best time if all gates were passed
-            if (gatesPassed === totalGates && gameTime < bestSlalomTime) {
-                bestSlalomTime = gameTime;
-                localStorage.setItem('downhillSkierBestSlalom', bestSlalomTime.toFixed(1));
-            }
         }
+        // Slalom best time is only saved when the course is completed (finishCourse)
 
-        cancelAnimationFrame(animationId);
+        stopLoop();
+        draw();
     }
 
-    // Game loop
-    function gameLoop() {
-        update();
-        draw();
-
-        if (gameState === 'playing') {
-            animationId = requestAnimationFrame(gameLoop);
+    // Slalom finish line crossed: time (including miss penalties) is final
+    function finishCourse() {
+        if (gameState !== 'playing') return;
+        courseComplete = true;
+        gameState = 'gameOver';
+        gameOverAt = performance.now();
+        isNewRecord = false;
+        const finalTime = Math.round(gameTime * 10) / 10;
+        if (finalTime < bestSlalomTime) {
+            bestSlalomTime = finalTime;
+            isNewRecord = true;
+            localStorage.setItem('downhillSkierBestSlalom', bestSlalomTime.toFixed(1));
         }
+        stopLoop();
+        draw();
     }
 
     // Handle input
     function handleClick(event) {
+        if (gameState === 'paused') {
+            resumeGame();
+            return;
+        }
         if (gameState === 'gameOver') {
+            // Ignore frantic taps right after the run ends so the result is seen
+            if (performance.now() - gameOverAt < 600) return;
             // Show mode selection buttons again
-            document.getElementById('modeButtons').style.display = 'flex';
-            document.getElementById('gameInfo').style.display = 'none';
-            document.getElementById('controlButtons').style.display = 'none';
+            document.getElementById('skierModeButtons').style.display = 'flex';
+            document.getElementById('skierControlButtons').style.display = 'none';
             gameState = 'menu';
             draw();
         }
@@ -1064,8 +1180,8 @@
         touchStartX = touch.clientX;
         touchStartY = touch.clientY;
 
-        // Handle tap on canvas for game over screen
-        if (gameState === 'gameOver') {
+        // Handle tap on canvas for game over / paused screen
+        if (gameState === 'gameOver' || gameState === 'paused') {
             e.preventDefault();
             handleClick();
         } else if (gameState === 'playing') {
@@ -1136,13 +1252,16 @@
             requestAnimationFrame(() => {
                 // Initialize canvas
                 gameCanvas = document.getElementById('skierCanvas');
-                ctx = gameCanvas.getContext('2d');
 
-                // Resize canvas to fit wrapper
-                resizeCanvas();
-
+                stopLoop();
                 gameState = 'menu';
+
+                // Resize canvas to fit wrapper (also sets up the HiDPI context)
+                resizeCanvas();
                 draw();
+
+                if (unregisterHidden) unregisterHidden();
+                unregisterHidden = window.ArcadeCommon.onHidden(pauseGame);
 
                 // Event listeners
                 document.addEventListener('keydown', handleKeyDown);
@@ -1163,6 +1282,11 @@
 
     // Setup HTML button controls
     function setupHTMLControls() {
+        // Buttons are static in index.html: bind once, otherwise every launch
+        // stacked another click handler (N loops = 2x/3x speed)
+        if (controlsBound) return;
+        controlsBound = true;
+
         // Mode selection buttons
         const btnDownhill = document.getElementById('btnDownhill');
         const btnSlalom = document.getElementById('btnSlalom');
@@ -1206,10 +1330,7 @@
         const btnNew = document.getElementById('skierBtnNew');
         if (btnNew) {
             btnNew.addEventListener('click', () => {
-                if (animationId) {
-                    cancelAnimationFrame(animationId);
-                    animationId = null;
-                }
+                stopLoop();
                 document.getElementById('skierModeButtons').style.display = 'flex';
                 document.getElementById('skierControlButtons').style.display = 'none';
                 gameState = 'menu';
@@ -1220,10 +1341,10 @@
 
     // Exit to menu
     window.exitDownhillSkierToMenu = function() {
-        if (animationId) {
-            cancelAnimationFrame(animationId);
-            animationId = null;
-        }
+        stopLoop();
+        gameState = 'menu';
+        keys = {};
+        if (unregisterHidden) { unregisterHidden(); unregisterHidden = null; }
 
         // Remove event listeners
         document.removeEventListener('keydown', handleKeyDown);
@@ -1231,6 +1352,7 @@
         window.removeEventListener('resize', resizeCanvas);
 
         if (gameCanvas) {
+            gameCanvas.removeEventListener('click', handleClick);
             gameCanvas.removeEventListener('touchstart', handleTouchStart);
             gameCanvas.removeEventListener('touchmove', handleTouchMove);
             gameCanvas.removeEventListener('touchend', handleTouchEnd);

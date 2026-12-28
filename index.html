@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Road Trip Games - Your Ultimate Travel Companion</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1e1e2e">
@@ -17,7 +17,7 @@
     <meta http-equiv="Expires" content="0">
 
     <!-- App Version for automatic updates -->
-    <script>window.APP_VERSION = '1.148.2';</script>
+    <script>window.APP_VERSION = '1.149.0';</script>
 
     <style>
         * {
@@ -470,6 +470,18 @@
             opacity: 0;
             transition: opacity 0.3s ease;
             pointer-events: none;
+        }
+
+        /* Fullscreen game sections (fixed + 100dvh): keep top bars clear of the notch/status bar */
+        [style*="position: fixed"][style*="100dvh"] {
+            padding-top: env(safe-area-inset-top, 0px);
+        }
+
+        .toast.update-toast {
+            top: max(20px, env(safe-area-inset-top, 0px));
+            background: #2563eb;
+            cursor: pointer;
+            white-space: nowrap;
         }
 
         .toast.show {
@@ -1319,8 +1331,54 @@
             </div>
 
             <!-- Joust Game Section (hidden by default) -->
-            <div id="joustGame" style="display: none;">
-                <div id="joustContent"></div>
+            <div id="joustGame" style="display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; height: 100dvh; background: #111; z-index: 1000; flex-direction: column;">
+                <!-- Top bar -->
+                <div style="display: flex; justify-content: space-between; align-items: center; padding: 0.3rem 0.5rem; padding-top: max(0.3rem, env(safe-area-inset-top, 0.3rem)); background: rgba(0,0,0,0.7); flex-shrink: 0; gap: 0.3rem; flex-wrap: nowrap;">
+                    <button onclick="exitJoust()" style="padding: 0.3rem 0.5rem; font-size: 0.75rem; background: #374151; color: white; border: none; border-radius: 4px; white-space: nowrap; touch-action: manipulation;">← Back</button>
+                    <span style="color: #FFD700; font-weight: bold; font-size: 0.85rem; white-space: nowrap;">🦤 Joust</span>
+                    <div style="display: flex; gap: 0.5rem; font-size: 0.75rem; color: #9ca3af; white-space: nowrap;">
+                        <span><span style="color: #4ade80;" id="joustScore">0</span> pts</span>
+                        <span>❤️<span style="color: #f87171;" id="joustLives">3</span></span>
+                        <span>W<span id="joustWave">1</span></span>
+                        <span>🏆<span style="color: #fbbf24;" id="joustBest">0</span></span>
+                    </div>
+                    <button onclick="joustShowHelp()" style="padding: 0.3rem 0.6rem; font-size: 0.8rem; background: #4b5563; color: white; border: none; border-radius: 4px; touch-action: manipulation;">?</button>
+                </div>
+
+                <!-- Canvas wrapper - fills remaining space -->
+                <div id="joustCanvasWrapper" style="position: relative; flex: 1; min-height: 0; overflow: hidden; display: flex; align-items: center; justify-content: center;">
+                    <canvas id="joustCanvas" style="display: block; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;"></canvas>
+                    <div id="joustOverlay" style="display: none; position: absolute; top: 0; left: 0; right: 0; bottom: 0; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: white; padding: 1rem; background: rgba(0,0,0,0.6); -webkit-user-select: none;"></div>
+                </div>
+
+                <!-- Controls -->
+                <div style="display: flex; justify-content: space-between; align-items: center; padding: 0.5rem 1rem; padding-bottom: max(0.8rem, env(safe-area-inset-bottom, 0.8rem)); flex-shrink: 0; background: rgba(0,0,0,0.5); gap: 0.5rem;">
+                    <div style="display: flex; flex-direction: column; gap: 0.3rem; align-items: flex-start;">
+                        <button id="joustFlapBtn" class="joust-ctl-btn" style="padding: 1.1rem 1.4rem; font-size: 1rem; font-weight: bold; background: linear-gradient(145deg, #22c55e, #16a34a); color: white; border: none; border-radius: 8px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">FLAP</button>
+                    </div>
+                    <div style="display: flex; flex-direction: column; gap: 0.3rem; align-items: center;">
+                        <button onclick="restartJoust()" style="padding: 0.5rem 0.8rem; font-size: 0.7rem; font-weight: bold; background: linear-gradient(145deg, #f97316, #ea580c); color: white; border: none; border-radius: 8px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">NEW</button>
+                        <button onclick="joustTogglePause()" style="padding: 0.4rem 0.6rem; font-size: 0.7rem; font-weight: bold; background: linear-gradient(145deg, #6366f1, #4f46e5); color: white; border: none; border-radius: 8px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">⏸️</button>
+                    </div>
+                    <div style="display: flex; gap: 0.4rem;">
+                        <button id="joustLeftBtn" class="joust-ctl-btn" style="padding: 1.1rem 1.6rem; font-size: 1.5rem; font-weight: bold; background: linear-gradient(145deg, #3b82f6, #2563eb); color: white; border: none; border-radius: 8px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">◀</button>
+                        <button id="joustRightBtn" class="joust-ctl-btn" style="padding: 1.1rem 1.6rem; font-size: 1.5rem; font-weight: bold; background: linear-gradient(145deg, #3b82f6, #2563eb); color: white; border: none; border-radius: 8px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">▶</button>
+                    </div>
+                </div>
+
+                <!-- Help Modal -->
+                <div id="joustHelpModal" style="display: none; position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.85); z-index: 2000; align-items: center; justify-content: center;" onclick="joustHideHelp()">
+                    <div style="background: #1f2937; color: white; padding: 1.2rem; border-radius: 12px; max-width: 320px; margin: 1rem; font-size: 0.9rem; line-height: 1.5;" onclick="event.stopPropagation()">
+                        <h3 style="margin: 0 0 0.5rem; color: #FFD700;">How to Play Joust</h3>
+                        <ul style="margin: 0; padding-left: 1.2rem;">
+                            <li>Tap FLAP (or SPACE / ↑) to fly; ◀ ▶ to steer</li>
+                            <li>Hit enemies from above to turn them into eggs</li>
+                            <li>Collect eggs (250 pts) before they hatch</li>
+                            <li>Avoid the lava and the pterodactyl!</li>
+                        </ul>
+                        <button onclick="joustHideHelp()" style="margin-top: 1rem; padding: 0.5rem 1.5rem; background: #16a34a; color: white; border: none; border-radius: 6px; font-size: 0.9rem;">Got it!</button>
+                    </div>
+                </div>
             </div>
 
             <!-- Tunnel Runner Game Section (hidden by default) -->
@@ -1533,8 +1591,59 @@
             </div>
 
             <!-- Qix Game Section (hidden by default) -->
-            <div id="qixGame" style="display: none;">
-                <div id="qixContent"></div>
+            <div id="qixGame" style="display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; height: 100dvh; background: #000; z-index: 1000; flex-direction: column;">
+                <!-- Top bar -->
+                <div style="display: flex; justify-content: space-between; align-items: center; padding: 0.3rem 0.5rem; padding-top: max(0.3rem, env(safe-area-inset-top, 0.3rem)); background: rgba(0,0,0,0.7); flex-shrink: 0; gap: 0.3rem; flex-wrap: nowrap;">
+                    <button onclick="exitQix()" style="padding: 0.3rem 0.5rem; font-size: 0.75rem; background: #374151; color: white; border: none; border-radius: 4px; white-space: nowrap; touch-action: manipulation;">← Back</button>
+                    <span style="color: #00ccff; font-weight: bold; font-size: 0.85rem; white-space: nowrap;">🎨 Qix</span>
+                    <div style="display: flex; gap: 0.5rem; font-size: 0.75rem; color: #9ca3af; white-space: nowrap;">
+                        <span><span style="color: #4ade80;" id="qixScore">0</span> pts</span>
+                        <span>❤️<span style="color: #f87171;" id="qixLives">3</span></span>
+                        <span>L<span id="qixLevel">1</span></span>
+                        <span><span style="color: #00ccff;" id="qixPercent">0</span>%/75</span>
+                        <span>🏆<span style="color: #fbbf24;" id="qixBest">0</span></span>
+                    </div>
+                    <button onclick="qixShowHelp()" style="padding: 0.3rem 0.6rem; font-size: 0.8rem; background: #4b5563; color: white; border: none; border-radius: 4px; touch-action: manipulation;">?</button>
+                </div>
+
+                <!-- Canvas wrapper - fills remaining space -->
+                <div id="qixCanvasWrapper" style="position: relative; flex: 1; min-height: 0; overflow: hidden; display: flex; align-items: center; justify-content: center;">
+                    <canvas id="qixCanvas" style="display: block; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;"></canvas>
+                    <div id="qixOverlay" style="display: none; position: absolute; top: 0; left: 0; right: 0; bottom: 0; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: white; padding: 1rem; -webkit-user-select: none;"></div>
+                </div>
+
+                <!-- Controls -->
+                <div style="display: flex; justify-content: space-between; align-items: center; padding: 0.4rem 1rem; padding-bottom: max(0.6rem, env(safe-area-inset-bottom, 0.6rem)); flex-shrink: 0; background: rgba(0,0,0,0.5);">
+                    <div style="min-width: 80px;">
+                        <button onclick="qixTogglePause()" style="padding: 0.6rem 0.8rem; font-size: 0.75rem; font-weight: bold; background: linear-gradient(145deg, #6366f1, #4f46e5); color: white; border: none; border-radius: 8px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">⏸️ PAUSE</button>
+                    </div>
+                    <button onclick="restartQix()" style="padding: 0.5rem 0.8rem; font-size: 0.7rem; font-weight: bold; background: linear-gradient(145deg, #f97316, #ea580c); color: white; border: none; border-radius: 8px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">NEW</button>
+                    <div style="display: grid; grid-template-columns: repeat(3, auto); gap: 3px;">
+                        <div></div>
+                        <button id="qixUpBtn" class="qix-dpad-btn" style="padding: 0.7rem 0.95rem; font-size: 1.2rem; font-weight: bold; background: linear-gradient(145deg, #3b82f6, #2563eb); color: white; border: none; border-radius: 6px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">▲</button>
+                        <div></div>
+                        <button id="qixLeftBtn" class="qix-dpad-btn" style="padding: 0.7rem 0.95rem; font-size: 1.2rem; font-weight: bold; background: linear-gradient(145deg, #3b82f6, #2563eb); color: white; border: none; border-radius: 6px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">◀</button>
+                        <div></div>
+                        <button id="qixRightBtn" class="qix-dpad-btn" style="padding: 0.7rem 0.95rem; font-size: 1.2rem; font-weight: bold; background: linear-gradient(145deg, #3b82f6, #2563eb); color: white; border: none; border-radius: 6px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">▶</button>
+                        <div></div>
+                        <button id="qixDownBtn" class="qix-dpad-btn" style="padding: 0.7rem 0.95rem; font-size: 1.2rem; font-weight: bold; background: linear-gradient(145deg, #3b82f6, #2563eb); color: white; border: none; border-radius: 6px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">▼</button>
+                        <div></div>
+                    </div>
+                </div>
+
+                <!-- Help Modal -->
+                <div id="qixHelpModal" style="display: none; position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.85); z-index: 2000; align-items: center; justify-content: center;" onclick="qixHideHelp()">
+                    <div style="background: #1f2937; color: white; padding: 1.2rem; border-radius: 12px; max-width: 320px; margin: 1rem; font-size: 0.9rem; line-height: 1.5;" onclick="event.stopPropagation()">
+                        <h3 style="margin: 0 0 0.5rem; color: #00ccff;">How to Play Qix</h3>
+                        <ul style="margin: 0; padding-left: 1.2rem;">
+                            <li>Use the D-pad (or arrow keys / WASD) to move along the edge</li>
+                            <li>Move into the open area to draw a line; return to an edge to claim the box</li>
+                            <li>Don't let the pink Qix touch the line you're drawing!</li>
+                            <li>Claim 75% of the playfield to advance</li>
+                        </ul>
+                        <button onclick="qixHideHelp()" style="margin-top: 1rem; padding: 0.5rem 1.5rem; background: #2563eb; color: white; border: none; border-radius: 6px; font-size: 0.9rem;">Got it!</button>
+                    </div>
+                </div>
             </div>
 
             <!-- Drug Wars Game Section (hidden by default) -->
@@ -1790,12 +1899,56 @@
             </div>
 
             <!-- Snake Game Section (hidden by default) -->
-            <div id="snakeGame" style="display: none;">
-                <div class="game-header">
-                    <button onclick="exitSnake()" class="game-back-btn">← Back</button>
-                    <h2 class="game-title">🐍 Snake</h2>
+            <div id="snakeGame" style="display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; height: 100dvh; background: #0a0a1a; z-index: 1000; flex-direction: column;">
+                <!-- Top bar -->
+                <div style="display: flex; justify-content: space-between; align-items: center; padding: 0.3rem 0.5rem; padding-top: max(0.3rem, env(safe-area-inset-top, 0.3rem)); background: rgba(0,0,0,0.7); flex-shrink: 0; gap: 0.3rem; flex-wrap: nowrap;">
+                    <button onclick="exitSnake()" style="padding: 0.3rem 0.5rem; font-size: 0.75rem; background: #374151; color: white; border: none; border-radius: 4px; white-space: nowrap; touch-action: manipulation;">← Back</button>
+                    <span style="color: #4ade80; font-weight: bold; font-size: 0.85rem; white-space: nowrap;">🐍 Snake</span>
+                    <div style="display: flex; gap: 0.6rem; font-size: 0.8rem; color: #9ca3af; white-space: nowrap;">
+                        <span><span style="color: #4ade80;" id="snakeScoreValue">0</span> pts</span>
+                        <span>🏆<span style="color: #fbbf24;" id="snakeHighScoreValue">0</span></span>
+                    </div>
+                    <button onclick="snakeShowHelp()" style="padding: 0.3rem 0.6rem; font-size: 0.8rem; background: #4b5563; color: white; border: none; border-radius: 4px; touch-action: manipulation;">?</button>
                 </div>
-                <div id="snakeContent"></div>
+
+                <!-- Canvas wrapper - fills remaining space (swipe anywhere here) -->
+                <div id="snakeCanvasWrapper" style="position: relative; flex: 1; min-height: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; touch-action: none;">
+                    <canvas id="snakeCanvas" style="display: block; border: 2px solid #4ade80; border-radius: 6px; box-shadow: 0 0 20px rgba(74, 222, 128, 0.3); touch-action: none; -webkit-user-select: none; -webkit-touch-callout: none;"></canvas>
+                    <div id="snakeOverlay" style="display: none; position: absolute; top: 0; left: 0; right: 0; bottom: 0; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 1rem; background: rgba(0,0,0,0.8); -webkit-user-select: none;"></div>
+                </div>
+
+                <!-- Controls -->
+                <div style="display: flex; justify-content: space-between; align-items: center; padding: 0.4rem 1rem; padding-bottom: max(0.6rem, env(safe-area-inset-bottom, 0.6rem)); flex-shrink: 0; background: rgba(0,0,0,0.5);">
+                    <div style="min-width: 80px;">
+                        <button onclick="snakeTogglePause()" style="padding: 0.6rem 0.8rem; font-size: 0.75rem; font-weight: bold; background: linear-gradient(145deg, #6366f1, #4f46e5); color: white; border: none; border-radius: 8px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">⏸️ PAUSE</button>
+                    </div>
+                    <button onclick="startSnakeGame()" style="padding: 0.5rem 0.8rem; font-size: 0.7rem; font-weight: bold; background: linear-gradient(145deg, #f97316, #ea580c); color: white; border: none; border-radius: 8px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">NEW</button>
+                    <div style="display: grid; grid-template-columns: repeat(3, auto); gap: 3px;">
+                        <div></div>
+                        <button id="snakeBtnUp" class="snake-dpad-btn" style="padding: 0.7rem 0.95rem; font-size: 1.2rem; font-weight: bold; background: linear-gradient(145deg, #22c55e, #16a34a); color: white; border: none; border-radius: 6px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">▲</button>
+                        <div></div>
+                        <button id="snakeBtnLeft" class="snake-dpad-btn" style="padding: 0.7rem 0.95rem; font-size: 1.2rem; font-weight: bold; background: linear-gradient(145deg, #22c55e, #16a34a); color: white; border: none; border-radius: 6px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">◀</button>
+                        <div></div>
+                        <button id="snakeBtnRight" class="snake-dpad-btn" style="padding: 0.7rem 0.95rem; font-size: 1.2rem; font-weight: bold; background: linear-gradient(145deg, #22c55e, #16a34a); color: white; border: none; border-radius: 6px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">▶</button>
+                        <div></div>
+                        <button id="snakeBtnDown" class="snake-dpad-btn" style="padding: 0.7rem 0.95rem; font-size: 1.2rem; font-weight: bold; background: linear-gradient(145deg, #22c55e, #16a34a); color: white; border: none; border-radius: 6px; touch-action: manipulation; -webkit-user-select: none; -webkit-touch-callout: none;">▼</button>
+                        <div></div>
+                    </div>
+                </div>
+
+                <!-- Help Modal -->
+                <div id="snakeHelpModal" style="display: none; position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.85); z-index: 2000; align-items: center; justify-content: center;" onclick="snakeHideHelp()">
+                    <div style="background: #1f2937; color: white; padding: 1.2rem; border-radius: 12px; max-width: 320px; margin: 1rem; font-size: 0.9rem; line-height: 1.5;" onclick="event.stopPropagation()">
+                        <h3 style="margin: 0 0 0.5rem; color: #4ade80;">How to Play Snake</h3>
+                        <ul style="margin: 0; padding-left: 1.2rem;">
+                            <li>Swipe on the board, use the D-pad, or arrow keys / WASD to steer</li>
+                            <li>Eat the red food to grow and score 10 points</li>
+                            <li>Don't hit the walls or your own tail</li>
+                            <li>The snake speeds up as it grows</li>
+                        </ul>
+                        <button onclick="snakeHideHelp()" style="margin-top: 1rem; padding: 0.5rem 1.5rem; background: #16a34a; color: white; border: none; border-radius: 6px; font-size: 0.9rem;">Got it!</button>
+                    </div>
+                </div>
             </div>
 
             <!-- 2048 Game Section (hidden by default) -->
@@ -2839,15 +2992,27 @@
             }, duration);
         }
 
-        // Pull to refresh functionality
+        // Pull to refresh functionality — only on the home screen, never during a game.
+        // Home = the .feature-grid is visible and the touch isn't inside any fixed overlay.
         let pullStartY = 0;
         let pulling = false;
 
+        function pullToRefreshAllowed(target) {
+            const grid = document.querySelector('.feature-grid');
+            if (!grid || grid.offsetParent === null || getComputedStyle(grid).display === 'none') return false;
+            for (let el = target; el && el !== document.body && el.nodeType === 1; el = el.parentElement) {
+                if (getComputedStyle(el).position === 'fixed') return false;
+            }
+            return true;
+        }
+
         document.addEventListener('touchstart', (e) => {
-            if (window.scrollY === 0) {
+            pulling = false;
+            pullStartY = 0;
+            if (window.scrollY === 0 && e.touches.length === 1 && pullToRefreshAllowed(e.target)) {
                 pullStartY = e.touches[0].clientY;
             }
-        });
+        }, { passive: true });
 
         document.addEventListener('touchmove', (e) => {
             if (window.scrollY === 0 && pullStartY > 0) {
@@ -2857,10 +3022,10 @@
                     document.getElementById('pullToRefresh').classList.add('visible');
                 }
             }
-        });
+        }, { passive: true });
 
         document.addEventListener('touchend', (e) => {
-            if (pulling) {
+            if (pulling && pullToRefreshAllowed(e.target)) {
                 window.location.reload();
             }
             pulling = false;
@@ -2873,34 +3038,43 @@
         // Register service worker for PWA functionality
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {
+                // null on first install: nothing to "update" from, so no toast then
+                const hadController = !!navigator.serviceWorker.controller;
+                let updateToastShown = false;
+
+                function showUpdateToast() {
+                    if (updateToastShown) return;
+                    updateToastShown = true;
+                    const toast = document.getElementById('updateToast');
+                    toast.textContent = 'Update available — Tap to refresh';
+                    toast.classList.add('show', 'update-toast');
+                    toast.onclick = () => window.location.reload();
+                }
+
                 navigator.serviceWorker.register('./sw.js')
                     .then(reg => {
                         console.log('Service Worker registered');
-
-                        // Check for updates every 10 seconds
-                        setInterval(() => {
-                            reg.update();
-                        }, 10000);
-
-                        // Check for updates immediately
-                        reg.update();
+                        const check = () => { if (navigator.onLine !== false) reg.update().catch(() => {}); };
+                        // Check on launch, when returning to the app, and every 5 minutes
+                        check();
+                        setInterval(check, 5 * 60 * 1000);
+                        document.addEventListener('visibilitychange', () => {
+                            if (document.visibilityState === 'visible') check();
+                        });
                     })
                     .catch(err => console.log('Service Worker registration failed:', err));
 
-                // Listen for update messages from service worker
+                // A new service worker activated (it sends UPDATE_AVAILABLE) — let the user choose when to reload
                 navigator.serviceWorker.addEventListener('message', event => {
-                    if (event.data.type === 'UPDATE_AVAILABLE') {
-                        showToast(`App updated to v${event.data.version}! Reloading...`);
-                        // Auto-reload after 2 seconds
-                        setTimeout(() => {
-                            window.location.reload();
-                        }, 2000);
+                    if (event.data && event.data.type === 'UPDATE_AVAILABLE' && hadController) {
+                        showUpdateToast();
                     }
                 });
             });
         }
     </script>
     <script src="travelFacts.js?v=1.134.7"></script>
+    <script src="games/arcade-common.js?v=1.0.0"></script>
     <script src="games/battleship.js?v=1.17.0"></script>
     <script src="games/connect4.js?v=1.31.2"></script>
     <script src="games/minesweeper.js?v=1.57.2"></script>

@@ -633,7 +633,26 @@
         }
     }
 
+    const HIGH_SCORE_KEY = 'joustHighScore';
+    let loop = null;
+    let unregisterHidden = null;
+    let controlsBound = false;
+
+    // Landscape phones: shrink the control buttons so the arena keeps some height
+    if (!document.getElementById('joust-styles')) {
+        const style = document.createElement('style');
+        style.id = 'joust-styles';
+        style.textContent = `
+            @media (orientation: landscape) and (max-height: 500px) {
+                #joustGame .joust-ctl-btn { padding: 0.6rem 1.1rem !important; font-size: 1.1rem !important; }
+            }
+        `;
+        document.head.appendChild(style);
+    }
+
     function initGame() {
+        const canvas = gameState.canvas;
+        const ctx = gameState.ctx;
         gameState = {
             player: new Player(),
             enemies: [],
@@ -645,13 +664,16 @@
             lives: 3,
             gameOver: false,
             gameStarted: false,
+            paused: false,
             keys: {},
-            canvas: null,
-            ctx: null,
-            animationId: null,
+            canvas: canvas,
+            ctx: ctx,
             waveTimer: 0,
             flapHeld: false,
-            animFrame: 0
+            animFrame: 0,
+            scoreRecorded: false,
+            best: window.ArcadeCommon ? window.ArcadeCommon.highScore(HIGH_SCORE_KEY, 0).best : 0,
+            newBest: false
         };
 
         loadPlatformsForWave(1);
@@ -659,13 +681,9 @@
     }
 
     function loadPlatformsForWave(wave) {
-        // Clear existing platforms
         gameState.platforms = [];
-
-        // Get platform layout for this wave (or use wave 4 layout for waves 5+)
+        // Platform layout for this wave (wave 4 layout for waves 5+)
         const platformData = WAVE_PLATFORMS[wave] || WAVE_PLATFORMS[4];
-
-        // Create platforms
         platformData.forEach(data => {
             gameState.platforms.push({
                 x: data.x || 0,
@@ -688,11 +706,10 @@
             const spacing = bottomPlatform.width / (enemyCount + 1);
             for (let i = 0; i < enemyCount; i++) {
                 const x = bottomPlatform.x + spacing * (i + 1);
-                const y = bottomPlatform.y - 45; // Standing on bottom platform
+                const y = bottomPlatform.y - 45;
                 gameState.enemies.push(new Enemy(gameState.wave, x, y));
             }
         } else {
-            // Other waves: Random spawning
             for (let i = 0; i < enemyCount; i++) {
                 gameState.enemies.push(new Enemy(gameState.wave));
             }
@@ -702,52 +719,47 @@
     function checkCollisions() {
         const player = gameState.player;
 
-        // Check pterodactyl collision (instant death, can't be defeated)
-        if (gameState.pterodactyl) {
+        // Pterodactyl kills on contact, but respawn invincibility protects the player
+        // (otherwise it kills repeatedly at the respawn point)
+        if (gameState.pterodactyl && !player.invincible) {
             const ptero = gameState.pterodactyl;
             if (player.x < ptero.x + ptero.width &&
                 player.x + player.width > ptero.x &&
                 player.y < ptero.y + ptero.height &&
                 player.y + player.height > ptero.y) {
-                // Pterodactyl kills player instantly (even if invincible)
-                player.invincible = false;
                 player.loseLife();
+                if (gameState.gameOver) return;
             }
         }
 
-        // Check enemy collisions - using proper AABB collision detection
+        // Enemy collisions (AABB)
         for (let i = gameState.enemies.length - 1; i >= 0; i--) {
             const enemy = gameState.enemies[i];
 
-            // Proper bounding box collision detection
             if (player.x < enemy.x + enemy.width &&
                 player.x + player.width > enemy.x &&
                 player.y < enemy.y + enemy.height &&
                 player.y + player.height > enemy.y) {
 
-                // Check who is higher
                 if (player.y < enemy.y - 10) {
                     // Player wins - enemy becomes egg
                     gameState.eggs.push(new Egg(enemy.x, enemy.y));
                     gameState.enemies.splice(i, 1);
                     gameState.score += enemy.pointValue;
-
-                    // Bounce player upward
                     player.velocityY = FLAP_POWER * 0.7; // Bounce effect
                 } else if (enemy.y < player.y - 10) {
                     // Enemy wins - lose a life (unless invincible)
                     if (!player.invincible) {
                         player.loseLife();
+                        if (gameState.gameOver) return;
                     }
                 }
             }
         }
 
-        // Check egg collisions - using proper AABB collision detection
+        // Egg collisions
         for (let i = gameState.eggs.length - 1; i >= 0; i--) {
             const egg = gameState.eggs[i];
-
-            // Proper bounding box collision detection
             if (player.x < egg.x + egg.width &&
                 player.x + player.width > egg.x &&
                 player.y < egg.y + egg.height &&
@@ -758,80 +770,93 @@
             }
         }
 
-        // Check if wave is complete
+        // Wave complete
         if (gameState.enemies.length === 0 && gameState.eggs.length === 0) {
             gameState.wave++;
-            gameState.score += 500; // Bonus for completing wave
-            loadPlatformsForWave(gameState.wave); // Load new platforms for next wave
+            gameState.score += 500;
+            loadPlatformsForWave(gameState.wave);
             spawnWave();
         }
     }
 
-    function update() {
-        if (!gameState.gameStarted || gameState.gameOver) return;
+    function isHelpOpen() {
+        const help = document.getElementById('joustHelpModal');
+        return !!help && help.style.display === 'flex';
+    }
 
-        // Update animation frame
+    // One fixed 60Hz simulation step (all physics constants are per-step)
+    function update() {
+        if (!gameState.gameStarted || gameState.gameOver || gameState.paused || isHelpOpen()) return;
+
         gameState.animFrame++;
 
-        // Update player - add momentum instead of instant movement
+        // Horizontal momentum
         if (gameState.keys['ArrowLeft'] || gameState.keys['a']) {
-            gameState.player.velocityX -= 0.5; // Accelerate left
-            if (gameState.player.velocityX < -MOVE_SPEED) {
-                gameState.player.velocityX = -MOVE_SPEED; // Cap speed
-            }
-            gameState.player.direction = -1; // Face left when moving left
+            gameState.player.velocityX -= 0.5;
+            if (gameState.player.velocityX < -MOVE_SPEED) gameState.player.velocityX = -MOVE_SPEED;
+            gameState.player.direction = -1;
         }
         if (gameState.keys['ArrowRight'] || gameState.keys['d']) {
-            gameState.player.velocityX += 0.5; // Accelerate right
-            if (gameState.player.velocityX > MOVE_SPEED) {
-                gameState.player.velocityX = MOVE_SPEED; // Cap speed
-            }
-            gameState.player.direction = 1; // Face right when moving right
+            gameState.player.velocityX += 0.5;
+            if (gameState.player.velocityX > MOVE_SPEED) gameState.player.velocityX = MOVE_SPEED;
+            gameState.player.direction = 1;
         }
 
         gameState.player.update();
+        if (gameState.gameOver) { endGame(); return; }
 
-        // Update wave timer and spawn pterodactyl if needed
+        // Pterodactyl appears after 45s (2700 fixed steps)
         gameState.waveTimer++;
-        if (gameState.waveTimer > 2700 && !gameState.pterodactyl) { // 45 seconds at 60fps
+        if (gameState.waveTimer > 2700 && !gameState.pterodactyl) {
             gameState.pterodactyl = new Pterodactyl();
         }
 
-        // Update pterodactyl
         if (gameState.pterodactyl) {
-            const result = gameState.pterodactyl.update();
-            if (result === 'remove') {
+            if (gameState.pterodactyl.update() === 'remove') {
                 gameState.pterodactyl = null;
             }
         }
 
-        // Update enemies
         gameState.enemies.forEach(enemy => enemy.update());
 
-        // Update eggs
         for (let i = gameState.eggs.length - 1; i >= 0; i--) {
-            const result = gameState.eggs[i].update();
-            if (result === 'hatch') {
-                // Egg hatches into new enemy
+            if (gameState.eggs[i].update() === 'hatch') {
                 const egg = gameState.eggs[i];
-                gameState.enemies.push(new Enemy(gameState.wave));
-                gameState.enemies[gameState.enemies.length - 1].x = egg.x;
-                gameState.enemies[gameState.enemies.length - 1].y = egg.y;
+                const hatched = new Enemy(gameState.wave);
+                hatched.x = egg.x;
+                hatched.y = egg.y;
+                gameState.enemies.push(hatched);
                 gameState.eggs.splice(i, 1);
             }
         }
 
         checkCollisions();
+        if (gameState.gameOver) endGame();
+    }
+
+    function endGame() {
+        if (gameState.scoreRecorded) return;
+        gameState.scoreRecorded = true;
+        gameState.keys = {};
+        const hs = window.ArcadeCommon
+            ? window.ArcadeCommon.highScore(HIGH_SCORE_KEY, gameState.score)
+            : { best: gameState.best, isNew: false };
+        gameState.best = hs.best;
+        gameState.newBest = hs.isNew;
     }
 
     function draw() {
         const ctx = gameState.ctx;
+        const canvas = gameState.canvas;
+        if (!ctx || !canvas || !gameState.player) return;
 
-        // Draw stone/rock background
+        // Map 800x600 logical coords onto the HiDPI backing store
+        ctx.setTransform(canvas.width / CANVAS_WIDTH, 0, 0, canvas.height / CANVAS_HEIGHT, 0, 0);
+
+        // Stone background
         ctx.fillStyle = '#2a2a2a';
         ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
 
-        // Add stone texture pattern
         ctx.fillStyle = 'rgba(40, 40, 40, 0.5)';
         for (let y = 0; y < CANVAS_HEIGHT; y += 40) {
             for (let x = 0; x < CANVAS_WIDTH; x += 40) {
@@ -840,259 +865,270 @@
             }
         }
 
-        // Add darker stone lines
         ctx.strokeStyle = 'rgba(20, 20, 20, 0.8)';
         ctx.lineWidth = 2;
+        ctx.beginPath();
         for (let y = 0; y < CANVAS_HEIGHT; y += 40) {
-            ctx.beginPath();
             ctx.moveTo(0, y);
             ctx.lineTo(CANVAS_WIDTH, y);
-            ctx.stroke();
         }
         for (let x = 0; x < CANVAS_WIDTH; x += 40) {
-            ctx.beginPath();
             ctx.moveTo(x, 0);
             ctx.lineTo(x, CANVAS_HEIGHT);
-            ctx.stroke();
         }
+        ctx.stroke();
 
-        // Draw lava at bottom
+        // Lava
         ctx.fillStyle = '#ff0000';
         ctx.fillRect(0, CANVAS_HEIGHT - 50, CANVAS_WIDTH, 50);
 
-        // Draw lava bubbles effect
+        // Lava bubbles (driven by game time so they freeze when paused)
         ctx.fillStyle = '#ff6600';
         for (let i = 0; i < 10; i++) {
-            const x = (i * 80 + Date.now() / 10) % CANVAS_WIDTH;
+            const x = (i * 80 + gameState.animFrame * 100 / 60) % CANVAS_WIDTH;
             ctx.fillRect(x, CANVAS_HEIGHT - 45, 20, 10);
         }
 
-        // Draw platforms - orange/tan color like classic Joust
-        ctx.fillStyle = '#D2691E';
+        // Platforms
         gameState.platforms.forEach(platform => {
-            // Main platform
+            ctx.fillStyle = '#D2691E';
             ctx.fillRect(platform.x, platform.y, platform.width, 15);
-
-            // Jagged top edge effect
             ctx.fillStyle = '#CD853F';
             for (let i = 0; i < platform.width; i += 20) {
                 ctx.fillRect(platform.x + i, platform.y - 3, 10, 3);
             }
-            ctx.fillStyle = '#D2691E';
         });
 
-        // Draw eggs
         gameState.eggs.forEach(egg => egg.draw(ctx));
-
-        // Draw enemies
         gameState.enemies.forEach(enemy => enemy.draw(ctx));
-
-        // Draw pterodactyl (draw in front of everything for visibility)
-        if (gameState.pterodactyl) {
-            gameState.pterodactyl.draw(ctx);
-        }
-
-        // Draw player
+        if (gameState.pterodactyl) gameState.pterodactyl.draw(ctx);
         gameState.player.draw(ctx);
 
-        // Draw UI
-        ctx.fillStyle = 'white';
-        ctx.font = '24px Arial';
-        ctx.textAlign = 'left';
-        ctx.fillText(`Score: ${gameState.score}`, 20, 40);
-        ctx.fillText(`Wave: ${gameState.wave}`, 20, 70);
-        ctx.fillText(`Lives: ${gameState.lives}`, 20, 100);
-
-        if (gameState.gameOver) {
-            ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
-            ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-
-            ctx.fillStyle = 'white';
-            ctx.font = '48px Arial';
-            ctx.textAlign = 'center';
-            ctx.fillText('Game Over!', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 50);
-            ctx.font = '32px Arial';
-            ctx.fillText(`Final Score: ${gameState.score}`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 10);
-            ctx.font = '24px Arial';
-            ctx.fillText('Click "Play Again" to restart', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 60);
-        }
-
-        if (!gameState.gameStarted && !gameState.gameOver) {
-            ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
-            ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-
-            ctx.fillStyle = 'white';
-            ctx.font = '32px Arial';
-            ctx.textAlign = 'center';
-            ctx.fillText('TAP SPACE or button to flap!', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2);
-            ctx.font = '24px Arial';
-            ctx.fillText('Arrow keys or buttons to move', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 40);
-            ctx.fillText('Defeat enemies from above!', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 70);
-        }
+        updateHud();
+        updateOverlay();
     }
 
-    function gameLoop() {
-        update();
+    // ---- DOM HUD / overlay (readable at any canvas scale) ----
+    const hudCache = {};
+    function setText(id, value) {
+        if (hudCache[id] === value) return;
+        hudCache[id] = value;
+        const el = document.getElementById(id);
+        if (el) el.textContent = value;
+    }
+
+    function updateHud() {
+        setText('joustScore', String(gameState.score));
+        setText('joustLives', String(Math.max(0, gameState.lives)));
+        setText('joustWave', String(gameState.wave));
+        setText('joustBest', String(Math.max(gameState.best, gameState.score)));
+    }
+
+    let overlayKey = '';
+    function updateOverlay() {
+        const overlay = document.getElementById('joustOverlay');
+        if (!overlay) return;
+        let key, html;
+        if (gameState.gameOver) {
+            key = 'over';
+            html = `<div style="font-size: 2rem; font-weight: bold; color: #f87171;">GAME OVER</div>
+                <div style="font-size: 1.1rem; margin-top: 0.5rem;">Score: <b style="color:#4ade80;">${gameState.score}</b></div>
+                <div style="font-size: 0.95rem; margin-top: 0.25rem; color: #fbbf24;">${gameState.newBest ? '🏆 New high score!' : 'Best: ' + gameState.best}</div>
+                <button onclick="restartJoust()" style="margin-top: 1rem; padding: 0.7rem 1.4rem; font-size: 1rem; font-weight: bold; background: linear-gradient(145deg, #22c55e, #16a34a); color: white; border: none; border-radius: 8px; touch-action: manipulation;">Play Again</button>`;
+        } else if (gameState.paused) {
+            key = 'paused';
+            html = `<div style="font-size: 2rem; font-weight: bold; color: #fbbf24;">PAUSED</div>
+                <div style="font-size: 1rem; margin-top: 0.5rem; color: #e5e7eb;">Tap to resume</div>`;
+        } else if (!gameState.gameStarted) {
+            key = 'start';
+            html = `<div style="font-size: 2.2rem; font-weight: bold; color: #FFD700;">JOUST</div>
+                <div style="font-size: 1rem; margin-top: 0.5rem;">Tap FLAP (or SPACE) to start</div>
+                <div style="font-size: 0.85rem; margin-top: 0.75rem; color: #d1d5db; line-height: 1.5;">◀ ▶ to move · defeat enemies from above<br>Avoid the lava and the pterodactyl!</div>`;
+        } else {
+            key = 'none';
+            html = '';
+        }
+        if (key === overlayKey) return;
+        overlayKey = key;
+        overlay.innerHTML = html;
+        overlay.style.display = key === 'none' ? 'none' : 'flex';
+    }
+
+    // ---- Sizing ----
+    function resizeCanvas() {
+        const wrapper = document.getElementById('joustCanvasWrapper');
+        const canvas = gameState.canvas;
+        if (!wrapper || !canvas || !window.ArcadeCommon) return;
+        let w = wrapper.clientWidth;
+        let h = wrapper.clientHeight;
+        if (w === 0 || h === 0) {
+            w = window.innerWidth;
+            h = window.innerHeight - 180;
+        }
+        const scale = Math.max(0.1, Math.min(w / CANVAS_WIDTH, h / CANVAS_HEIGHT));
+        gameState.ctx = window.ArcadeCommon.setupHiDPICanvas(canvas,
+            Math.floor(CANVAS_WIDTH * scale), Math.floor(CANVAS_HEIGHT * scale));
         draw();
-        gameState.animationId = requestAnimationFrame(gameLoop);
+    }
+
+    function onResize() {
+        requestAnimationFrame(resizeCanvas);
+    }
+
+    // ---- Input ----
+    function doFlap() {
+        if (gameState.paused) { resumeGame(); return; }
+        if (gameState.gameOver) return;
+        if (!gameState.gameStarted) gameState.gameStarted = true;
+        gameState.player.flap();
     }
 
     function handleKeyDown(e) {
-        // Prevent repeated flapping from holding key down
-        if (e.repeat) return;
+        if (document.hidden) return;
+        if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' '].includes(e.key)) e.preventDefault();
+        if (e.repeat) return; // one flap per key press
 
-        gameState.keys[e.key] = true;
-
-        if ((e.key === ' ' || e.key === 'ArrowUp' || e.key === 'w')) {
-            e.preventDefault();
-
-            if (!gameState.gameStarted && !gameState.gameOver) {
-                gameState.gameStarted = true;
-            }
-
-            if (gameState.gameStarted) {
-                gameState.player.flap(); // Single flap on key press
-            }
+        if (e.key === 'p' || e.key === 'P') {
+            togglePause();
+            return;
         }
+        if (e.key === ' ' || e.key === 'ArrowUp' || e.key === 'w') {
+            doFlap();
+            return;
+        }
+        if (!gameState.paused) gameState.keys[e.key] = true;
     }
 
     function handleKeyUp(e) {
         gameState.keys[e.key] = false;
     }
 
-    window.launchJoust = function() {
-        document.querySelector('.welcome').style.display = 'none';
-        document.querySelector('.feature-grid').style.display = 'none';
-        if (typeof hideAllMenus === 'function') hideAllMenus();
-        document.getElementById('joustGame').style.display = 'block';
+    function bindHoldButton(id, key) {
+        const btn = document.getElementById(id);
+        if (!btn) return;
+        const down = (e) => { if (e) e.preventDefault(); if (!gameState.paused) gameState.keys[key] = true; };
+        const up = () => { gameState.keys[key] = false; };
+        btn.addEventListener('touchstart', down, { passive: false });
+        btn.addEventListener('touchend', (e) => { e.preventDefault(); up(); }, { passive: false });
+        btn.addEventListener('touchcancel', up);
+        btn.addEventListener('mousedown', down);
+        btn.addEventListener('mouseup', up);
+        btn.addEventListener('mouseleave', up);
+    }
 
-        showJoustGame();
-    };
+    function bindControlsOnce() {
+        if (controlsBound) return;
+        controlsBound = true;
 
-    function showJoustGame() {
-        const content = document.getElementById('joustContent');
-        content.innerHTML = `
-            <div class="game-container">
-                <div class="game-card">
-                    <div class="game-header">
-                        <button onclick="exitJoust()" class="game-back-btn">← Back</button>
-                        <h2 class="game-title">Joust</h2>
-                        <button onclick="restartJoust()" class="game-btn game-btn-primary" style="padding: 0.5rem 1rem; font-size: 0.9rem;">Play Again</button>
-                    </div>
-
-                    <canvas id="joustCanvas" width="800" height="600" style="border: 2px solid #333; border-radius: 10px; background: #000; max-width: 100%; height: auto; display: block; margin: 0 auto;"></canvas>
-
-                    <!-- Mobile Controls -->
-                    <div style="display: flex; gap: 0.5rem; justify-content: space-between; align-items: flex-end; margin-top: 0.5rem;">
-                        <button id="joustFlapBtn" class="game-btn game-btn-success" style="width: 70px; height: 70px; border-radius: 50%; font-size: 0.9rem;">FLAP</button>
-                        <div style="display: flex; gap: 0.5rem;">
-                            <button id="joustLeftBtn" class="game-dpad-btn" style="width: 70px; height: 70px;">◀</button>
-                            <button id="joustRightBtn" class="game-dpad-btn" style="width: 70px; height: 70px;">▶</button>
-                        </div>
-                    </div>
-
-                    <div class="game-rules">
-                        <h4>How to Play:</h4>
-                        <ul>
-                            <li>Tap FLAP to fly - defeat enemies from above</li>
-                            <li>Collect eggs (250 pts) before they hatch</li>
-                            <li>Avoid the lava and pterodactyl!</li>
-                        </ul>
-                    </div>
-                </div>
-            </div>
-        `;
-
-        initGame();
-
-        gameState.canvas = document.getElementById('joustCanvas');
-        gameState.ctx = gameState.canvas.getContext('2d');
-
-        // Keyboard controls
-        document.addEventListener('keydown', handleKeyDown);
-        document.addEventListener('keyup', handleKeyUp);
-
-        // Mobile button controls
         const flapBtn = document.getElementById('joustFlapBtn');
-        const leftBtn = document.getElementById('joustLeftBtn');
-        const rightBtn = document.getElementById('joustRightBtn');
+        if (flapBtn) {
+            // touchstart's preventDefault suppresses the emulated mouse events, so no double flap
+            flapBtn.addEventListener('touchstart', (e) => { e.preventDefault(); doFlap(); }, { passive: false });
+            flapBtn.addEventListener('touchend', (e) => e.preventDefault(), { passive: false });
+            flapBtn.addEventListener('mousedown', (e) => { e.preventDefault(); doFlap(); });
+        }
+        bindHoldButton('joustLeftBtn', 'ArrowLeft');
+        bindHoldButton('joustRightBtn', 'ArrowRight');
 
-        flapBtn.addEventListener('touchstart', (e) => {
-            e.preventDefault();
-            if (!gameState.gameStarted && !gameState.gameOver) {
-                gameState.gameStarted = true;
-            }
-            if (gameState.gameStarted) {
-                gameState.player.flap(); // Single flap on tap
-            }
-        });
-
-        flapBtn.addEventListener('click', (e) => {
-            e.preventDefault();
-            if (!gameState.gameStarted && !gameState.gameOver) {
-                gameState.gameStarted = true;
-            }
-            if (gameState.gameStarted) {
-                gameState.player.flap(); // Single flap on click
-            }
-        });
-
-        leftBtn.addEventListener('touchstart', (e) => {
-            e.preventDefault();
-            gameState.keys['ArrowLeft'] = true;
-        });
-        leftBtn.addEventListener('touchend', (e) => {
-            e.preventDefault();
-            gameState.keys['ArrowLeft'] = false;
-        });
-        leftBtn.addEventListener('mousedown', () => {
-            gameState.keys['ArrowLeft'] = true;
-        });
-        leftBtn.addEventListener('mouseup', () => {
-            gameState.keys['ArrowLeft'] = false;
-        });
-
-        rightBtn.addEventListener('touchstart', (e) => {
-            e.preventDefault();
-            gameState.keys['ArrowRight'] = true;
-        });
-        rightBtn.addEventListener('touchend', (e) => {
-            e.preventDefault();
-            gameState.keys['ArrowRight'] = false;
-        });
-        rightBtn.addEventListener('mousedown', () => {
-            gameState.keys['ArrowRight'] = true;
-        });
-        rightBtn.addEventListener('mouseup', () => {
-            gameState.keys['ArrowRight'] = false;
-        });
-
-        // Load assets then start game loop
-        if (!assets.loaded && !assets.sprites) {
-            loadAssets(() => {
-                gameLoop();
+        const overlay = document.getElementById('joustOverlay');
+        if (overlay) {
+            overlay.addEventListener('click', () => {
+                if (gameState.paused) resumeGame();
             });
-        } else {
-            gameLoop();
         }
     }
 
-    window.exitJoust = function() {
-        if (gameState.animationId) {
-            cancelAnimationFrame(gameState.animationId);
-        }
+    // ---- Pause ----
+    function pauseGame() {
+        if (gameState.gameOver || !gameState.gameStarted) return;
+        gameState.paused = true;
+        gameState.keys = {};
+        updateOverlay();
+    }
+
+    function resumeGame() {
+        gameState.paused = false;
+        updateOverlay();
+    }
+
+    function togglePause() {
+        if (gameState.paused) resumeGame();
+        else pauseGame();
+    }
+
+    // ---- Lifecycle ----
+    function startNewGame() {
+        if (loop) loop.stop();
+        gameState.canvas = document.getElementById('joustCanvas');
+        initGame();
+        overlayKey = '';
+        for (const k in hudCache) delete hudCache[k];
+        resizeCanvas();
+        loop = window.ArcadeCommon.fixedStep(update, draw);
+        loop.start();
+    }
+
+    window.launchJoust = function() {
+        if (typeof hideAllMenus === 'function') hideAllMenus();
+        document.getElementById('joustGame').style.display = 'flex';
+
+        bindControlsOnce();
         document.removeEventListener('keydown', handleKeyDown);
         document.removeEventListener('keyup', handleKeyUp);
+        document.addEventListener('keydown', handleKeyDown);
+        document.addEventListener('keyup', handleKeyUp);
+        window.addEventListener('resize', onResize);
+        window.addEventListener('orientationchange', onResize);
+        if (unregisterHidden) unregisterHidden();
+        unregisterHidden = window.ArcadeCommon.onHidden(pauseGame);
+
+        if (!assets.loaded && !assets.pterrors && !USE_FALLBACK_GRAPHICS) {
+            loadAssets(() => {});
+        }
+
+        requestAnimationFrame(() => {
+            requestAnimationFrame(startNewGame);
+        });
+    };
+
+    window.exitJoust = function() {
+        if (loop) {
+            loop.stop();
+            loop = null;
+        }
+        gameState.keys = {};
+        document.removeEventListener('keydown', handleKeyDown);
+        document.removeEventListener('keyup', handleKeyUp);
+        window.removeEventListener('resize', onResize);
+        window.removeEventListener('orientationchange', onResize);
+        if (unregisterHidden) {
+            unregisterHidden();
+            unregisterHidden = null;
+        }
+        const help = document.getElementById('joustHelpModal');
+        if (help) help.style.display = 'none';
 
         document.getElementById('joustGame').style.display = 'none';
         document.getElementById('arcadeMenu').style.display = 'block';
     };
 
     window.restartJoust = function() {
-        if (gameState.animationId) {
-            cancelAnimationFrame(gameState.animationId);
-        }
-        showJoustGame();
+        startNewGame();
+    };
+
+    window.joustTogglePause = function() {
+        togglePause();
+    };
+
+    window.joustShowHelp = function() {
+        gameState.keys = {};
+        const help = document.getElementById('joustHelpModal');
+        if (help) help.style.display = 'flex';
+    };
+
+    window.joustHideHelp = function() {
+        const help = document.getElementById('joustHelpModal');
+        if (help) help.style.display = 'none';
     };
 
 })();

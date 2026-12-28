@@ -50,8 +50,43 @@
         ufoTimer: 0,
         hyperspaceCooldown: 0,
         fireTimer: 0, // Cooldown between shots
-
+        respawnTimer: 0, // Frames until ship respawns (replaces setTimeout)
+        waveTimer: 0,    // Frames until next wave spawns (replaces setTimeout)
+        highScore: 0,
+        newHighScore: false,
     };
+
+    const HIGH_SCORE_KEY = 'asteroidsHighScore';
+    let loop = null;           // ArcadeCommon.fixedStep instance
+    let unregisterHidden = null;
+
+    function saveHighScore() {
+        const r = ArcadeCommon.highScore(HIGH_SCORE_KEY, gameState.score);
+        gameState.highScore = r.best;
+        return r;
+    }
+
+    function isGameVisible() {
+        const el = document.getElementById('asteroidsGame');
+        return !!el && el.style.display !== 'none';
+    }
+
+    function isHelpOpen() {
+        const el = document.getElementById('astHelpOverlay');
+        return !!el && el.style.display === 'block';
+    }
+
+    function pauseGame() {
+        if (gameState.gameStarted && !gameState.gameOver) {
+            gameState.paused = true;
+            gameState.ship.thrusting = false;
+            gameState.ship.rotating = 0;
+        }
+    }
+
+    function resumeGame() {
+        gameState.paused = false;
+    }
 
     // Load Nipple.js from CDN
     function loadNippleJs() {
@@ -84,6 +119,10 @@
         gameState.hyperspaceCooldown = 0;
         gameState.fireTimer = 0;
         gameState.firing = false;
+        gameState.respawnTimer = 0;
+        gameState.waveTimer = 0;
+        gameState.newHighScore = false;
+        gameState.highScore = ArcadeCommon.highScore(HIGH_SCORE_KEY, 0).best;
 
         resetShip();
         spawnAsteroids(4); // Start with 4 asteroids
@@ -129,17 +168,23 @@
             thrusting: false,
             rotating: 0,
             invulnerable: 120, // 2 seconds of invulnerability
+            dead: false,
         };
     }
 
     function spawnAsteroids(count) {
         for (let i = 0; i < count; i++) {
             let x, y;
-            // Spawn away from center to avoid hitting player
+            // Spawn away from the ship (or center if no ship yet) to avoid hitting player
+            const sx = gameState.ship ? gameState.ship.x : CANVAS_WIDTH / 2;
+            const sy = gameState.ship ? gameState.ship.y : CANVAS_HEIGHT / 2;
+            const minDist = Math.min(150, Math.min(CANVAS_WIDTH, CANVAS_HEIGHT) * 0.35);
+            let tries = 0;
             do {
                 x = Math.random() * CANVAS_WIDTH;
                 y = Math.random() * CANVAS_HEIGHT;
-            } while (distance(x, y, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2) < 150);
+                tries++;
+            } while (distance(x, y, sx, sy) < minDist && tries < 100);
 
             const angle = Math.random() * Math.PI * 2;
             const speed = ASTEROID_SPEED_BASE + Math.random() * 1;
@@ -211,7 +256,7 @@
     }
 
     function hyperspace() {
-        if (gameState.hyperspaceCooldown > 0) return;
+        if (gameState.hyperspaceCooldown > 0 || gameState.ship.dead || gameState.paused) return;
 
         // 10% chance of self-destruct
         if (Math.random() < 0.1) {
@@ -243,18 +288,23 @@
     }
 
     function destroyShip() {
+        // Ship is already dead/respawning or game is over - can't die again
+        if (gameState.ship.dead || gameState.gameOver) return;
+
         createExplosion(gameState.ship.x, gameState.ship.y, 30);
         gameState.lives--;
+        gameState.ship.dead = true;
+        gameState.ship.thrusting = false;
+        gameState.ship.vx = 0;
+        gameState.ship.vy = 0;
 
         if (gameState.lives > 0) {
-            // Respawn after delay
-            setTimeout(() => {
-                if (!gameState.gameOver) {
-                    resetShip();
-                }
-            }, 2000);
+            // Respawn after ~2 seconds (frame counter; pauses with the game, reset on restart)
+            gameState.respawnTimer = 120;
         } else {
             gameState.gameOver = true;
+            const r = saveHighScore();
+            gameState.newHighScore = r.isNew && gameState.score > 0;
         }
     }
 
@@ -300,27 +350,46 @@
             }
         }
 
-        // Check if level complete
-        if (gameState.asteroids.length === 0) {
+        // Check if level complete (waveTimer guard prevents double-trigger)
+        if (gameState.asteroids.length === 0 && gameState.waveTimer === 0) {
             gameState.level++;
-            setTimeout(() => {
-                spawnAsteroids(4 + gameState.level);
-            }, 2000);
+            gameState.waveTimer = 120; // ~2 seconds, handled in update()
         }
     }
 
-    function update(dt) {
-        if (!gameState.gameStarted || gameState.gameOver || gameState.paused) return;
+    // Called at a fixed 60Hz by ArcadeCommon.fixedStep; per-step constants assume 60 steps/sec
+    function update() {
+        if (!gameState.gameStarted || gameState.gameOver || gameState.paused || isHelpOpen()) return;
+
+        // Respawn countdown
+        if (gameState.respawnTimer > 0) {
+            gameState.respawnTimer--;
+            if (gameState.respawnTimer === 0 && !gameState.gameOver) {
+                resetShip();
+            }
+        }
+
+        // Next wave countdown
+        if (gameState.waveTimer > 0) {
+            gameState.waveTimer--;
+            if (gameState.waveTimer === 0) {
+                spawnAsteroids(4 + gameState.level);
+                // Grace period at the start of each wave
+                if (!gameState.ship.dead) {
+                    gameState.ship.invulnerable = Math.max(gameState.ship.invulnerable, 120);
+                }
+            }
+        }
 
         const ship = gameState.ship;
 
         // Update ship rotation
-        if (ship.rotating !== 0) {
+        if (!ship.dead && ship.rotating !== 0) {
             ship.angle += ship.rotating * 0.1;
         }
 
         // Update ship thrust
-        if (ship.thrusting) {
+        if (!ship.dead && ship.thrusting) {
             const thrustPower = 0.2;
             ship.vx += Math.cos(ship.angle) * thrustPower;
             ship.vy += Math.sin(ship.angle) * thrustPower;
@@ -338,8 +407,10 @@
         ship.vy *= 0.99;
 
         // Update ship position
-        ship.x += ship.vx;
-        ship.y += ship.vy;
+        if (!ship.dead) {
+            ship.x += ship.vx;
+            ship.y += ship.vy;
+        }
 
         // Wrap ship
         ship.x = wrap(ship.x, CANVAS_WIDTH);
@@ -361,7 +432,7 @@
         }
 
         // Automatic firing when fire button held
-        if (gameState.firing && gameState.fireTimer === 0) {
+        if (gameState.firing && gameState.fireTimer === 0 && !ship.dead) {
             shootBullet();
             gameState.fireTimer = 10; // Fire rate: every 10 frames (~6 shots/sec)
         }
@@ -469,8 +540,8 @@
             }
         }
 
-        // Collision detection - ship vs asteroids
-        if (ship.invulnerable === 0) {
+        // Collision detection - ship vs asteroids (skip while dead/respawning)
+        if (ship.invulnerable === 0 && !ship.dead) {
             for (let i = 0; i < gameState.asteroids.length; i++) {
                 const asteroid = gameState.asteroids[i];
                 if (distance(ship.x, ship.y, asteroid.x, asteroid.y) < asteroid.radius + 10) {
@@ -480,7 +551,7 @@
             }
 
             // Ship vs UFOs
-            for (let i = 0; i < gameState.ufos.length; i++) {
+            for (let i = 0; i < gameState.ufos.length && !ship.dead; i++) {
                 const ufo = gameState.ufos[i];
                 if (distance(ship.x, ship.y, ufo.x, ufo.y) < ufo.radius + 10) {
                     destroyShip();
@@ -489,7 +560,7 @@
             }
 
             // Ship vs enemy bullets
-            for (let i = gameState.bullets.length - 1; i >= 0; i--) {
+            for (let i = gameState.bullets.length - 1; i >= 0 && !ship.dead; i--) {
                 const bullet = gameState.bullets[i];
                 if (bullet.enemy && distance(ship.x, ship.y, bullet.x, bullet.y) < 10) {
                     destroyShip();
@@ -559,7 +630,7 @@
         }
 
         // Draw ship (if alive and not respawning)
-        if (gameState.lives > 0 && (gameState.ship.invulnerable === 0 || Math.floor(gameState.ship.invulnerable / 5) % 2 === 0)) {
+        if (gameState.lives > 0 && !gameState.ship.dead && (gameState.ship.invulnerable === 0 || Math.floor(gameState.ship.invulnerable / 5) % 2 === 0)) {
             const ship = gameState.ship;
             ctx.save();
             ctx.translate(ship.x, ship.y);
@@ -611,7 +682,7 @@
         ctx.fillText(`${gameState.score}`, 8, hudFont + 5);
 
         ctx.textAlign = 'center';
-        ctx.fillText(`L${gameState.level}`, CANVAS_WIDTH / 2, hudFont + 5);
+        ctx.fillText(`L${gameState.level}  HI ${Math.max(gameState.highScore, gameState.score)}`, CANVAS_WIDTH / 2, hudFont + 5);
 
         // Draw lives as small ships
         ctx.textAlign = 'right';
@@ -666,23 +737,73 @@
             ctx.fillText(`Score: ${gameState.score}`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + fontSize * 0.3);
             ctx.fillText(`Level: ${gameState.level}`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + fontSize);
 
+            ctx.fillText(gameState.newHighScore ? 'NEW HIGH SCORE!' : `High: ${gameState.highScore}`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + fontSize * 1.7);
+
             ctx.font = `${fontSize * 0.5}px monospace`;
-            ctx.fillText('Tap NEW to restart', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + fontSize * 2);
+            ctx.fillText('Tap NEW to restart', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + fontSize * 2.6);
+        }
+
+        // Paused overlay
+        if (gameState.paused && !gameState.gameOver) {
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+            ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+            const fontSize = Math.min(CANVAS_WIDTH / 10, 36);
+            ctx.fillStyle = '#fff';
+            ctx.textAlign = 'center';
+            ctx.font = `bold ${fontSize}px monospace`;
+            ctx.fillText('PAUSED', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - fontSize * 0.3);
+            ctx.font = `${fontSize * 0.5}px monospace`;
+            ctx.fillText('Tap to resume', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + fontSize * 0.7);
         }
     }
 
-    let lastTime = 0;
-    function gameLoop(time) {
-        const dt = Math.min((time - lastTime) / 1000, 0.1);
-        lastTime = time;
+    // Resize/rotation: resize the canvas and rescale all positions so objects stay on-screen
+    function sizeCanvas() {
+        const wrapper = document.getElementById('astCanvasWrapper');
+        if (!wrapper || !gameState.canvas) return;
+        let w = wrapper.clientWidth;
+        let h = wrapper.clientHeight;
+        if (w === 0 || h === 0) {
+            w = window.innerWidth;
+            h = window.innerHeight - 160;
+        }
+        const oldW = CANVAS_WIDTH;
+        const oldH = CANVAS_HEIGHT;
+        CANVAS_WIDTH = w;
+        CANVAS_HEIGHT = h;
+        gameState.ctx = ArcadeCommon.setupHiDPICanvas(gameState.canvas, w, h);
+        return { sx: oldW > 0 ? w / oldW : 1, sy: oldH > 0 ? h / oldH : 1 };
+    }
 
-        update(dt);
+    function handleResize() {
+        if (!isGameVisible() || !gameState.canvas) return;
+        const r = sizeCanvas();
+        if (!r || (r.sx === 1 && r.sy === 1)) return;
+        const scalePos = (o) => { o.x *= r.sx; o.y *= r.sy; };
+        scalePos(gameState.ship);
+        gameState.asteroids.forEach(scalePos);
+        gameState.bullets.forEach(scalePos);
+        gameState.ufos.forEach(scalePos);
+        gameState.particles.forEach(scalePos);
+        gameState.ship.x = Math.max(0, Math.min(CANVAS_WIDTH, gameState.ship.x));
+        gameState.ship.y = Math.max(0, Math.min(CANVAS_HEIGHT, gameState.ship.y));
         render();
+    }
 
-        gameState.animationId = requestAnimationFrame(gameLoop);
+    function handleHidden() {
+        if (isGameVisible()) pauseGame();
     }
 
     function handleKeyDown(e) {
+        if (!isGameVisible()) return;
+
+        // Any key resumes from pause
+        if (gameState.paused) {
+            resumeGame();
+            if (e.key === ' ') e.preventDefault();
+            return;
+        }
+
         // Prevent default for arrow keys and space
         if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'Shift'].includes(e.key)) {
             e.preventDefault();
@@ -721,6 +842,7 @@
     }
 
     function handleKeyUp(e) {
+        if (!isGameVisible()) return;
         gameState.keys[e.key] = false;
 
         if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
@@ -803,18 +925,19 @@
         gameState.canvas = document.getElementById('asteroidsCanvas');
         gameState.ctx = gameState.canvas.getContext('2d');
 
-        // Size canvas to fill wrapper
-        const wrapper = document.getElementById('astCanvasWrapper');
-        CANVAS_WIDTH = wrapper.clientWidth;
-        CANVAS_HEIGHT = wrapper.clientHeight;
-        gameState.canvas.width = CANVAS_WIDTH;
-        gameState.canvas.height = CANVAS_HEIGHT;
+        // Size canvas to fill wrapper (HiDPI backing store, game coords in CSS pixels)
+        sizeCanvas();
 
         initGame();
 
-        // Keyboard controls
+        // Keyboard controls (named handlers - addEventListener dedupes repeat launches)
         document.addEventListener('keydown', handleKeyDown);
         document.addEventListener('keyup', handleKeyUp);
+        window.addEventListener('resize', handleResize);
+        if (!unregisterHidden) unregisterHidden = ArcadeCommon.onHidden(handleHidden);
+
+        // Tap canvas to resume when paused
+        gameState.canvas.addEventListener('pointerdown', () => { if (gameState.paused) resumeGame(); });
 
         // Simple button controls
         const leftBtn = document.getElementById('astLeftBtn');
@@ -822,30 +945,25 @@
         const thrustBtn = document.getElementById('astThrustBtn');
         const fireBtn = document.getElementById('astFireBtn');
 
-        // Left button
-        leftBtn.addEventListener('touchstart', (e) => { e.preventDefault(); gameState.ship.rotating = -1; });
-        leftBtn.addEventListener('touchend', (e) => { e.preventDefault(); gameState.ship.rotating = 0; });
-        leftBtn.addEventListener('mousedown', () => gameState.ship.rotating = -1);
-        leftBtn.addEventListener('mouseup', () => gameState.ship.rotating = 0);
-        leftBtn.addEventListener('mouseleave', () => gameState.ship.rotating = 0);
+        // Hold-button helper: passive:false so preventDefault works; touchcancel releases
+        function bindHold(btn, onDown, onUp) {
+            btn.addEventListener('touchstart', (e) => { e.preventDefault(); if (gameState.paused) { resumeGame(); return; } onDown(); }, { passive: false });
+            btn.addEventListener('touchend', (e) => { e.preventDefault(); onUp(); }, { passive: false });
+            btn.addEventListener('touchcancel', () => onUp());
+            btn.addEventListener('mousedown', (e) => { e.preventDefault(); if (gameState.paused) { resumeGame(); return; } onDown(); });
+            btn.addEventListener('mouseup', () => onUp());
+            btn.addEventListener('mouseleave', () => onUp());
+        }
 
-        // Right button
-        rightBtn.addEventListener('touchstart', (e) => { e.preventDefault(); gameState.ship.rotating = 1; });
-        rightBtn.addEventListener('touchend', (e) => { e.preventDefault(); gameState.ship.rotating = 0; });
-        rightBtn.addEventListener('mousedown', () => gameState.ship.rotating = 1);
-        rightBtn.addEventListener('mouseup', () => gameState.ship.rotating = 0);
-        rightBtn.addEventListener('mouseleave', () => gameState.ship.rotating = 0);
-
-        // Thrust button
-        thrustBtn.addEventListener('touchstart', (e) => { e.preventDefault(); gameState.ship.thrusting = true; });
-        thrustBtn.addEventListener('touchend', (e) => { e.preventDefault(); gameState.ship.thrusting = false; });
-        thrustBtn.addEventListener('mousedown', () => gameState.ship.thrusting = true);
-        thrustBtn.addEventListener('mouseup', () => gameState.ship.thrusting = false);
-        thrustBtn.addEventListener('mouseleave', () => gameState.ship.thrusting = false);
+        // Left / right / thrust (gameState.ship is replaced on respawn, so always read it fresh)
+        bindHold(leftBtn, () => { gameState.ship.rotating = -1; }, () => { if (gameState.ship.rotating === -1) gameState.ship.rotating = 0; });
+        bindHold(rightBtn, () => { gameState.ship.rotating = 1; }, () => { if (gameState.ship.rotating === 1) gameState.ship.rotating = 0; });
+        bindHold(thrustBtn, () => { gameState.ship.thrusting = true; }, () => { gameState.ship.thrusting = false; });
 
         // Fire button (toggle mode - tap to start/stop firing)
         let fireToggled = false;
         function toggleFire() {
+            if (gameState.paused) { resumeGame(); return; }
             if (!gameState.gameStarted && !gameState.gameOver) gameState.gameStarted = true;
             fireToggled = !fireToggled;
             gameState.firing = fireToggled;
@@ -854,8 +972,8 @@
                 : 'linear-gradient(145deg, #f44336, #d32f2f)';
             fireBtn.textContent = fireToggled ? '🔥 FIRING' : '🔥 FIRE';
         }
-        fireBtn.addEventListener('touchstart', (e) => { e.preventDefault(); toggleFire(); });
-        fireBtn.addEventListener('mousedown', toggleFire);
+        fireBtn.addEventListener('touchstart', (e) => { e.preventDefault(); toggleFire(); }, { passive: false });
+        fireBtn.addEventListener('mousedown', (e) => { e.preventDefault(); toggleFire(); });
 
         // Help button
         const helpBtn = document.getElementById('astHelpBtn');
@@ -865,17 +983,21 @@
         helpClose.addEventListener('click', () => helpOverlay.style.display = 'none');
         helpOverlay.addEventListener('click', (e) => { if (e.target === helpOverlay) helpOverlay.style.display = 'none'; });
 
-        // Start game loop
-        lastTime = 0;
-        gameLoop(0);
+        // Start fixed-step (60Hz) game loop
+        if (!loop) loop = ArcadeCommon.fixedStep(update, render);
+        loop.stop();
+        render();
+        loop.start();
     }
 
     window.exitAsteroids = function() {
-        if (gameState.animationId) {
-            cancelAnimationFrame(gameState.animationId);
-        }
+        if (loop) loop.stop();
+        if (gameState.gameStarted) saveHighScore();
+        gameState.gameOver = true; // stop any pending respawn/wave counters
         document.removeEventListener('keydown', handleKeyDown);
         document.removeEventListener('keyup', handleKeyUp);
+        window.removeEventListener('resize', handleResize);
+        if (unregisterHidden) { unregisterHidden(); unregisterHidden = null; }
 
         // Show main header again
         const mainHeader = document.querySelector('.header');
@@ -886,9 +1008,8 @@
     };
 
     window.restartAsteroids = function() {
-        if (gameState.animationId) {
-            cancelAnimationFrame(gameState.animationId);
-        }
+        if (loop) loop.stop();
+        if (gameState.gameStarted) saveHighScore();
         showAsteroidsGame();
     };
 

@@ -80,6 +80,10 @@
             }
 
             .g2048-board {
+                touch-action: none;
+                overscroll-behavior: contain;
+                -webkit-user-select: none;
+                user-select: none;
                 background: linear-gradient(145deg, #2a2a4a, #1a1a3a);
                 border: 3px solid #444;
                 border-radius: 12px;
@@ -249,6 +253,46 @@
         canContinue: false
     };
 
+    const SAVE_KEY = '2048SavedGame';
+
+    // Persist the in-progress game so it survives closing the app
+    function saveGame() {
+        try {
+            if (gameState.mode === 'gameover') {
+                localStorage.removeItem(SAVE_KEY);
+                return;
+            }
+            localStorage.setItem(SAVE_KEY, JSON.stringify({
+                grid: grid,
+                score: gameState.score,
+                won: gameState.won,
+                canContinue: gameState.canContinue,
+                mode: gameState.mode
+            }));
+        } catch (e) {}
+    }
+
+    // Returns true if a valid saved game was restored
+    function loadGame() {
+        let data;
+        try {
+            data = JSON.parse(localStorage.getItem(SAVE_KEY));
+        } catch (e) {
+            return false;
+        }
+        if (!data || !Array.isArray(data.grid) || data.grid.length !== GRID_SIZE) return false;
+        const ok = data.grid.every(row => Array.isArray(row) && row.length === GRID_SIZE &&
+            row.every(v => Number.isInteger(v) && v >= 0));
+        if (!ok) return false;
+        grid = data.grid.map(row => row.slice());
+        gameState.score = Number.isInteger(data.score) ? data.score : 0;
+        gameState.won = !!data.won;
+        gameState.canContinue = !!data.canContinue;
+        gameState.mode = (data.mode === 'won' && !gameState.canContinue) ? 'won' : 'playing';
+        if (!canMove()) return false; // stale finished board: start fresh instead
+        return true;
+    }
+
     function initGame() {
         // Initialize empty grid
         grid = [];
@@ -266,8 +310,10 @@
 
         addRandomTile();
         addRandomTile();
+        window.close2048Modal();
         renderBoard();
         renderGrid();
+        saveGame();
     }
 
     function addRandomTile() {
@@ -399,6 +445,8 @@
                 gameState.mode = 'gameover';
             }
 
+            saveGame();
+
             renderGrid();
             updateScore();
 
@@ -413,6 +461,8 @@
     function updateScore() {
         const scoreEl = document.getElementById('g2048-score');
         if (scoreEl) scoreEl.textContent = gameState.score;
+        const bestEl = document.getElementById('g2048-best');
+        if (bestEl) bestEl.textContent = gameState.bestScore;
     }
 
     function renderGrid() {
@@ -456,7 +506,7 @@
                     </div>
                     <div class="g2048-score-box">
                         <div class="g2048-score-label">Best</div>
-                        <div class="g2048-score-value">${gameState.bestScore}</div>
+                        <div class="g2048-score-value" id="g2048-best">${gameState.bestScore}</div>
                     </div>
                 </div>
 
@@ -545,6 +595,7 @@
         gameState.canContinue = true;
         gameState.mode = 'playing';
         close2048Modal();
+        saveGame();
     };
 
     window.init2048Game = function() {
@@ -592,6 +643,13 @@
         touchStartY = e.touches[0].clientY;
     }
 
+    // Keep swipes on the board from scrolling the page / pull-to-refresh
+    function handleTouchMove(e) {
+        if (e.target && e.target.closest && e.target.closest('.g2048-board')) {
+            e.preventDefault();
+        }
+    }
+
     function handleTouchEnd(e) {
         const touchEndX = e.changedTouches[0].clientX;
         const touchEndY = e.changedTouches[0].clientY;
@@ -623,10 +681,25 @@
         document.getElementById('game2048').style.display = 'block';
 
         document.addEventListener('keydown', handleKeyDown);
-        document.getElementById('game2048Content').addEventListener('touchstart', handleTouchStart);
-        document.getElementById('game2048Content').addEventListener('touchend', handleTouchEnd);
+        const content = document.getElementById('game2048Content');
+        content.addEventListener('touchstart', handleTouchStart, { passive: true });
+        content.addEventListener('touchmove', handleTouchMove, { passive: false });
+        content.addEventListener('touchend', handleTouchEnd);
 
-        initGame();
+        gameState.bestScore = parseInt(localStorage.getItem('2048BestScore')) || 0;
+
+        // Resume the saved game if there is one; New Game still starts fresh
+        if (loadGame()) {
+            window.close2048Modal();
+            renderBoard();
+            renderGrid();
+            updateScore();
+            if (gameState.mode === 'won' && !gameState.canContinue) {
+                showWinModal();
+            }
+        } else {
+            initGame();
+        }
     };
 
     window.exit2048 = function() {
@@ -634,6 +707,7 @@
         const content = document.getElementById('game2048Content');
         if (content) {
             content.removeEventListener('touchstart', handleTouchStart);
+            content.removeEventListener('touchmove', handleTouchMove);
             content.removeEventListener('touchend', handleTouchEnd);
         }
         close2048Modal();

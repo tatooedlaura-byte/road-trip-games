@@ -9,6 +9,21 @@
     let highScore = parseInt(localStorage.getItem('tunnelRunnerHighScore') || '0');
     let highCoins = parseInt(localStorage.getItem('tunnelRunnerHighCoins') || '0');
     let animationId;
+    let loop = null;          // ArcadeCommon fixed 60Hz step
+    let isNewHigh = false;
+    let isNewCoins = false;
+    let gameOverAt = 0;       // ms timestamp; taps ignored briefly after game over
+    let keyListenerBound = false;
+    let assetsLoading = false;
+    let assetCallbacks = [];
+    let unregisterHidden = null;
+
+    function getLoop() {
+        if (!loop) {
+            loop = window.ArcadeCommon.fixedStep(function () { update(); }, function () { draw(); });
+        }
+        return loop;
+    }
 
     const GAME_WIDTH = 800;
     const GAME_HEIGHT = 600;
@@ -60,6 +75,11 @@
 
     // Load all assets
     function loadAssets(callback) {
+        // Load once; later launches reuse the already-loaded images
+        if (assetsLoaded) { callback(); return; }
+        assetCallbacks.push(callback);
+        if (assetsLoading) return;
+        assetsLoading = true;
         let loaded = 0;
         const toLoad = 24; // ship + 20 fire frames + coin + 2 stars
 
@@ -67,7 +87,9 @@
             loaded++;
             if (loaded >= toLoad) {
                 assetsLoaded = true;
-                callback();
+                const cbs = assetCallbacks;
+                assetCallbacks = [];
+                cbs.forEach(cb => cb());
             }
         }
 
@@ -385,8 +407,12 @@
         }
 
         initStarfield();
+        isNewHigh = false;
+        isNewCoins = false;
         gameState = 'playing';
-        gameLoop();
+        const l = getLoop();
+        l.stop();
+        l.start();
     }
 
     // Update game state
@@ -613,6 +639,13 @@
             drawParticles();
             drawRocket();
             drawScore();
+        } else if (gameState === 'paused') {
+            drawStarfield();
+            drawTunnel();
+            drawParticles();
+            drawRocket();
+            drawScore();
+            drawPaused();
         } else if (gameState === 'gameOver') {
             drawStarfield();
             drawTunnel();
@@ -620,6 +653,25 @@
             drawRocket();
             drawGameOver();
         }
+    }
+
+    function drawPaused() {
+        ctx.fillStyle = 'rgba(10, 10, 30, 0.7)';
+        ctx.fillRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
+        ctx.fillStyle = '#feca57';
+        ctx.font = 'bold 40px Arial';
+        ctx.textAlign = 'center';
+        ctx.fillText('PAUSED', GAME_WIDTH / 2, GAME_HEIGHT / 2 - 20);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '24px Arial';
+        ctx.fillText('Tap to resume', GAME_WIDTH / 2, GAME_HEIGHT / 2 + 25);
+    }
+
+    function pauseGame() {
+        if (gameState !== 'playing') return;
+        gameState = 'paused';
+        if (loop) loop.stop();
+        draw();
     }
 
     // Draw loading screen
@@ -922,14 +974,14 @@
         ctx.fillText(`Coins: ${coins}`, GAME_WIDTH / 2, GAME_HEIGHT / 2 + 10);
         ctx.shadowBlur = 0;
 
-        if (score > highScore || coins > highCoins) {
+        if (isNewHigh || isNewCoins) {
             ctx.fillStyle = '#55efc4';
             ctx.shadowColor = 'rgba(85, 239, 196, 0.8)';
             ctx.shadowBlur = 15;
             ctx.font = 'bold 24px Arial';
             let messages = [];
-            if (score > highScore) messages.push('NEW HIGH SCORE');
-            if (coins > highCoins) messages.push('MOST COINS');
+            if (isNewHigh) messages.push('NEW HIGH SCORE');
+            if (isNewCoins) messages.push('MOST COINS');
             ctx.fillText(`${messages.join(' & ')}!`, GAME_WIDTH / 2, GAME_HEIGHT / 2 + 50);
             ctx.shadowBlur = 0;
         } else {
@@ -948,35 +1000,38 @@
 
     // Game over
     function gameOver() {
+        if (gameState !== 'playing') return; // multiple collisions in one step
         gameState = 'gameOver';
+        gameOverAt = performance.now();
 
-        if (score > highScore) {
+        isNewHigh = score > highScore;
+        if (isNewHigh) {
             highScore = score;
             localStorage.setItem('tunnelRunnerHighScore', highScore.toString());
         }
 
-        if (coins > highCoins) {
+        isNewCoins = coins > highCoins;
+        if (isNewCoins) {
             highCoins = coins;
             localStorage.setItem('tunnelRunnerHighCoins', highCoins.toString());
         }
 
-        cancelAnimationFrame(animationId);
-    }
-
-    // Game loop
-    function gameLoop() {
-        update();
+        if (loop) loop.stop();
         draw();
-
-        if (gameState === 'playing') {
-            animationId = requestAnimationFrame(gameLoop);
-        }
     }
 
     // Handle input
     function handleTap() {
-        if (gameState === 'menu' || gameState === 'gameOver') {
+        if (gameState === 'gameOver') {
+            // Ignore frantic taps right after crashing so the result screen is seen
+            if (performance.now() - gameOverAt < 600) return;
             initGame();
+        } else if (gameState === 'menu') {
+            initGame();
+        } else if (gameState === 'paused') {
+            gameState = 'playing';
+            rocket.velocity = 0;
+            getLoop().start();
         } else if (gameState === 'playing') {
             rocket.velocity = rocket.lift;
         }
@@ -1010,7 +1065,15 @@
         document.getElementById('tunnelRunnerGame').style.display = 'block';
 
         gameCanvas = document.getElementById('tunnelCanvas');
-        ctx = gameCanvas.getContext('2d');
+        // HiDPI backing store (dpr capped at 2); game still draws in 800x600 units
+        ctx = window.ArcadeCommon.setupHiDPICanvas(gameCanvas, GAME_WIDTH, GAME_HEIGHT);
+        gameCanvas.style.width = '100%';
+        gameCanvas.style.maxWidth = GAME_WIDTH + 'px';
+        gameCanvas.style.height = 'auto';
+
+        if (loop) loop.stop();
+        if (unregisterHidden) unregisterHidden();
+        unregisterHidden = window.ArcadeCommon.onHidden(pauseGame);
 
         gameState = 'loading';
         draw();
@@ -1036,19 +1099,22 @@
             handleTap();
         });
 
-        document.addEventListener('keydown', (e) => {
-            if (e.code === 'Space' && document.getElementById('tunnelRunnerGame').style.display === 'block') {
-                e.preventDefault();
-                handleTap();
-            }
-        });
+        if (!keyListenerBound) {
+            keyListenerBound = true;
+            document.addEventListener('keydown', (e) => {
+                if (e.code === 'Space' && document.getElementById('tunnelRunnerGame').style.display === 'block') {
+                    e.preventDefault();
+                    handleTap();
+                }
+            });
+        }
     };
 
     // Exit to menu
     window.exitTunnelRunnerToMenu = function() {
-        if (animationId) {
-            cancelAnimationFrame(animationId);
-        }
+        if (loop) loop.stop();
+        if (unregisterHidden) { unregisterHidden(); unregisterHidden = null; }
+        if (gameState === 'playing' || gameState === 'paused') gameState = 'menu';
 
         document.getElementById('tunnelRunnerGame').style.display = 'none';
         document.getElementById('arcadeMenu').style.display = 'block';

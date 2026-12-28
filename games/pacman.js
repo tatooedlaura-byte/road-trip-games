@@ -68,6 +68,41 @@
     let movingUp = false;
     let movingDown = false;
 
+    // Pause state (app hidden) + listener bookkeeping
+    let paused = false;
+    let unregisterHidden = null;
+    const HIGH_SCORE_KEY = 'pacmanHighScore';
+
+    function isGameVisible() {
+        const el = document.getElementById('pacmanGame');
+        return !!el && el.style.display !== 'none' && el.style.display !== '';
+    }
+
+    function isHelpOpen() {
+        const el = document.getElementById('pacmanHelpModal');
+        return !!el && el.style.display === 'flex';
+    }
+
+    function pauseGame() {
+        if (gameState !== 'playing') return;
+        paused = true;
+        movingUp = movingDown = movingLeft = movingRight = false;
+    }
+
+    function resumeGame() {
+        paused = false;
+    }
+
+    function handleHidden() {
+        if (isGameVisible()) pauseGame();
+    }
+
+    // Persist the high score if the current score beats it (game over, NEW, Back)
+    function saveHighScore() {
+        const r = ArcadeCommon.highScore(HIGH_SCORE_KEY, score);
+        highScore = r.best;
+    }
+
     // Resize canvas to fit screen
     function resizeCanvas() {
         const wrapper = document.getElementById('pacmanCanvasWrapper');
@@ -98,8 +133,9 @@
         scaleFactor = CANVAS_WIDTH / BASE_WIDTH;
 
         if (canvas) {
-            canvas.width = CANVAS_WIDTH;
-            canvas.height = CANVAS_HEIGHT;
+            // HiDPI backing store; drawing stays in CSS pixels. Entity positions
+            // are stored in base units (pixelX/pixelY), so resize needs no rescale.
+            ctx = ArcadeCommon.setupHiDPICanvas(canvas, CANVAS_WIDTH, CANVAS_HEIGHT);
         }
     }
 
@@ -531,19 +567,25 @@
     }
 
     // Check collisions
+    // Runs after both Pac-Man and ghosts have moved. Uses pixel distance (base
+    // units) instead of pre-move grid tiles so head-on tile swaps can't pass through.
+    const COLLISION_DIST = BASE_TILE_SIZE * 0.75;
     function checkCollisions() {
         if (!pacman) return;
 
-        ghosts.forEach(ghost => {
-            if (ghost.gridX === pacman.gridX && ghost.gridY === pacman.gridY) {
+        for (const ghost of ghosts) {
+            const dx = ghost.pixelX - pacman.pixelX;
+            const dy = ghost.pixelY - pacman.pixelY;
+            if (dx * dx + dy * dy < COLLISION_DIST * COLLISION_DIST) {
                 if (ghost.mode === 'frightened') {
                     ghost.mode = 'eaten';
                     score += 200;
                 } else if (ghost.mode !== 'eaten' && ghost.mode !== 'exiting') {
                     loseLife();
+                    return; // ghosts/pacman were reset - stop checking this frame
                 }
             }
-        });
+        }
     }
 
     // Lose a life
@@ -551,10 +593,7 @@
         lives--;
         if (lives <= 0) {
             gameState = 'gameover';
-            if (score > highScore) {
-                highScore = score;
-                localStorage.setItem('pacmanHighScore', highScore);
-            }
+            saveHighScore();
         } else {
             pacman = createPacman();
             ghosts = createGhosts();
@@ -750,6 +789,19 @@
             ctx.fillText(`Final Score: ${score}`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + fontSize * 0.5);
             ctx.fillText('Tap NEW to restart', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + fontSize * 1.5);
         }
+
+        if (paused && gameState === 'playing') {
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+            ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+            const fontSize = Math.max(24, CANVAS_WIDTH / 15);
+            ctx.fillStyle = '#FFFF00';
+            ctx.font = `bold ${fontSize}px Arial`;
+            ctx.textAlign = 'center';
+            ctx.fillText('PAUSED', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - fontSize * 0.3);
+            ctx.fillStyle = '#FFFFFF';
+            ctx.font = `${fontSize * 0.6}px Arial`;
+            ctx.fillText('Tap to resume', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + fontSize * 0.7);
+        }
     }
 
     // Game loop
@@ -758,7 +810,7 @@
         const deltaTime = timestamp - lastFrameTime;
 
         if (deltaTime >= FRAME_DURATION) {
-            update();
+            if (!paused && !isHelpOpen()) update();
             render();
             updateHUD();
             lastFrameTime = timestamp - (deltaTime % FRAME_DURATION);
@@ -788,11 +840,12 @@
         const btnRight = document.getElementById('pacmanBtnRight');
 
         function addControlListeners(btn, startFn, endFn) {
-            if (!btn) return;
-            btn.addEventListener('touchstart', (e) => { e.preventDefault(); startFn(); }, { passive: false });
+            if (!btn || btn.dataset.pacmanBound) return; // bind once (buttons are static / moved, not recreated)
+            btn.dataset.pacmanBound = '1';
+            btn.addEventListener('touchstart', (e) => { e.preventDefault(); if (paused) { resumeGame(); return; } startFn(); }, { passive: false });
             btn.addEventListener('touchend', (e) => { e.preventDefault(); endFn(); }, { passive: false });
             btn.addEventListener('touchcancel', endFn);
-            btn.addEventListener('mousedown', (e) => { e.preventDefault(); startFn(); });
+            btn.addEventListener('mousedown', (e) => { e.preventDefault(); if (paused) { resumeGame(); return; } startFn(); });
             btn.addEventListener('mouseup', endFn);
             btn.addEventListener('mouseleave', endFn);
         }
@@ -805,7 +858,13 @@
 
     // Handle keyboard input
     function handleKeyDown(e) {
+        if (!isGameVisible() || isHelpOpen()) return;
         if (gameState !== 'playing') return;
+        if (paused) {
+            if (e.key.startsWith('Arrow') || e.key === ' ') e.preventDefault();
+            resumeGame();
+            return;
+        }
 
         switch (e.key) {
             case 'ArrowUp':
@@ -862,6 +921,8 @@
 
     // Start new game
     function startNewGame() {
+        saveHighScore(); // keep the score if NEW is tapped mid-game
+        paused = false;
         score = 0;
         lives = 3;
         level = 1;
@@ -883,7 +944,6 @@
             return;
         }
 
-        ctx = canvas.getContext('2d');
         resizeCanvas();
 
         createMaze();
@@ -894,6 +954,12 @@
         document.addEventListener('keyup', handleKeyUp);
 
         window.addEventListener('resize', resizeCanvas);
+        if (!unregisterHidden) unregisterHidden = ArcadeCommon.onHidden(handleHidden);
+
+        if (!canvas.dataset.pacmanBound) {
+            canvas.dataset.pacmanBound = '1';
+            canvas.addEventListener('pointerdown', () => { if (paused) resumeGame(); });
+        }
 
         gameLoop(0);
     }
@@ -972,6 +1038,12 @@
 
     // Exit game
     window.exitPacman = function() {
+        saveHighScore(); // keep the score if Back is tapped mid-game
+        paused = false;
+        document.removeEventListener('keydown', handleKeyDown);
+        document.removeEventListener('keyup', handleKeyUp);
+        window.removeEventListener('resize', resizeCanvas);
+        if (unregisterHidden) { unregisterHidden(); unregisterHidden = null; }
         document.getElementById('pacmanGame').style.display = 'none';
         document.getElementById('arcadeMenu').style.display = 'block';
 

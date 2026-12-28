@@ -10,7 +10,62 @@
     let score = 0;
     let lives = 3;
     let level = 1;
-    let animationId;
+    let loop = null;
+    let paused = false;
+    let levelCompleteTimer = 0; // frames until next level starts (replaces setTimeout)
+    let highScore = 0;
+    let newHighScore = false;
+    let controlsBound = false;
+    let unregisterHidden = null;
+    let launchPending = false;
+    const HIGH_SCORE_KEY = 'centipedeHighScore';
+
+    function isGameVisible() {
+        const el = document.getElementById('centipedeGame');
+        return !!el && el.style.display !== 'none' && el.style.display !== '';
+    }
+
+    function isHelpOpen() {
+        const el = document.getElementById('centipedeHelp');
+        return !!el && el.style.display === 'flex';
+    }
+
+    function clearKeys() {
+        for (const k in keys) keys[k] = false;
+    }
+
+    function pauseGame() {
+        if (gameState === 'playing' || gameState === 'levelComplete') {
+            paused = true;
+            clearKeys();
+        }
+    }
+
+    function resumeGame() {
+        paused = false;
+    }
+
+    function handleHidden() {
+        if (isGameVisible()) pauseGame();
+    }
+
+    function saveHighScore() {
+        const r = ArcadeCommon.highScore(HIGH_SCORE_KEY, score);
+        highScore = r.best;
+        return r;
+    }
+
+    function resetToMenu() {
+        if (gameState === 'playing' || gameState === 'levelComplete') saveHighScore();
+        score = 0;
+        lives = 3;
+        level = 1;
+        player = null;
+        paused = false;
+        levelCompleteTimer = 0;
+        newHighScore = false;
+        gameState = 'menu';
+    }
 
     // Dynamic canvas sizing
     let CANVAS_WIDTH = 480;
@@ -51,20 +106,49 @@
             h = window.innerHeight - 120;
         }
 
-        CANVAS_WIDTH = w;
-        CANVAS_HEIGHT = h;
-        gameCanvas.width = CANVAS_WIDTH;
-        gameCanvas.height = CANVAS_HEIGHT;
+        CANVAS_WIDTH = Math.floor(w);
+        CANVAS_HEIGHT = Math.floor(h);
+        // HiDPI backing store; game coordinates stay in CSS pixels
+        ctx = ArcadeCommon.setupHiDPICanvas(gameCanvas, CANVAS_WIDTH, CANVAS_HEIGHT);
 
         // Scale factor for game elements
         scaleFactor = Math.min(CANVAS_WIDTH / 480, CANVAS_HEIGHT / 600);
 
         // Recalculate grid based on new size
+        const oldGrid = GRID_SIZE;
         GRID_SIZE = Math.floor(BASE_GRID_SIZE * scaleFactor);
         if (GRID_SIZE < 8) GRID_SIZE = 8; // Minimum grid size
         COLS = Math.floor(CANVAS_WIDTH / GRID_SIZE);
         ROWS = Math.floor(CANVAS_HEIGHT / GRID_SIZE);
         PLAYER_START_ROW = ROWS - 2;
+        return oldGrid > 0 ? GRID_SIZE / oldGrid : 1;
+    }
+
+    // Resize / rotation mid-game: rescale positions to the new grid and re-clamp the player
+    function handleResize() {
+        if (!isGameVisible() || !gameCanvas) return;
+        const ratio = resizeCanvas();
+        if (ratio !== 1) {
+            for (const m of mushrooms) {
+                m.x = m.gridX * GRID_SIZE;
+                m.y = m.gridY * GRID_SIZE;
+            }
+            for (const c of centipedes) {
+                for (const seg of c.segments) {
+                    seg.x *= ratio;
+                    seg.y *= ratio;
+                }
+            }
+            for (const e of enemies) { e.x *= ratio; e.y *= ratio; }
+            for (const b of bullets) { b.x *= ratio; b.y *= ratio; }
+            if (player) { player.x *= ratio; player.y *= ratio; }
+        }
+        if (player) {
+            const playerMinY = (ROWS - PLAYER_AREA_ROWS) * GRID_SIZE;
+            player.x = Math.max(0, Math.min(CANVAS_WIDTH - GRID_SIZE, player.x));
+            player.y = Math.max(playerMinY, Math.min(CANVAS_HEIGHT - GRID_SIZE, player.y));
+        }
+        draw();
     }
 
     // Player object
@@ -157,13 +241,30 @@
         centipedes.push(createCentipede(centipedeLength, CANVAS_WIDTH - GRID_SIZE, 0, 'left'));
 
         gameState = 'playing';
-        if (!animationId) {
-            gameLoop();
-        }
+        paused = false;
+        levelCompleteTimer = 0;
+        newHighScore = false;
+        highScore = ArcadeCommon.highScore(HIGH_SCORE_KEY, 0).best;
+        startLoop();
     }
 
-    // Update game state
+    function startLoop() {
+        if (!loop) loop = ArcadeCommon.fixedStep(update, draw);
+        loop.start(); // idempotent
+    }
+
+    // Update game state - called at a fixed 60Hz by ArcadeCommon.fixedStep
     function update() {
+        if (paused || isHelpOpen()) return;
+
+        if (gameState === 'levelComplete') {
+            if (levelCompleteTimer > 0) {
+                levelCompleteTimer--;
+                if (levelCompleteTimer === 0) startNextLevel();
+            }
+            return;
+        }
+
         if (gameState !== 'playing') return;
 
         // Update invincibility timer
@@ -208,7 +309,7 @@
         spawnEnemies();
 
         // Check if level complete
-        if (centipedes.length === 0) {
+        if (gameState === 'playing' && centipedes.length === 0) {
             nextLevel();
         }
     }
@@ -225,11 +326,12 @@
             }
 
             // Check collision with player (if not invincible)
-            if (!player.invincible) {
+            if (!player.invincible && gameState === 'playing') {
                 for (let segment of centipede.segments) {
                     if (Math.abs(segment.x - player.x) < GRID_SIZE &&
                         Math.abs(segment.y - player.y) < GRID_SIZE) {
                         loseLife();
+                        break; // only one life per hit
                     }
                 }
             }
@@ -621,6 +723,7 @@
 
     // Lose a life
     function loseLife() {
+        if (player.invincible || gameState !== 'playing') return;
         lives--;
         if (lives <= 0) {
             gameOver();
@@ -637,9 +740,13 @@
     function nextLevel() {
         level++;
         gameState = 'levelComplete';
+        // Show level complete message briefly (~2s); counted in update() so it
+        // pauses with the game and is cleared by NEW/exit
+        levelCompleteTimer = 120;
+    }
 
-        // Show level complete message briefly
-        setTimeout(() => {
+    function startNextLevel() {
+        {
             // Clear everything for new level
             centipedes = [];
             bullets = [];
@@ -684,13 +791,14 @@
             centipedes.push(createCentipede(centipedeLength, CANVAS_WIDTH - GRID_SIZE, 0, 'left'));
 
             gameState = 'playing';
-        }, 2000);
+        }
     }
 
-    // Game over
+    // Game over (loop keeps running so restart works; update() idles)
     function gameOver() {
         gameState = 'gameOver';
-        cancelAnimationFrame(animationId);
+        const r = saveHighScore();
+        newHighScore = r.isNew && score > 0;
     }
 
     // Draw game
@@ -717,6 +825,24 @@
         } else if (gameState === 'gameOver') {
             drawGameOver();
         }
+
+        if (paused && (gameState === 'playing' || gameState === 'levelComplete')) {
+            drawPaused();
+        }
+    }
+
+    function drawPaused() {
+        const titleSize = Math.max(24, Math.min(48, CANVAS_WIDTH / 10));
+        const textSize = Math.max(16, Math.min(28, CANVAS_WIDTH / 18));
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+        ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.font = `bold ${titleSize}px Arial`;
+        ctx.fillText('PAUSED', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 10);
+        ctx.font = `${textSize}px Arial`;
+        ctx.fillText('Tap to resume', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + textSize + 10);
+        ctx.textAlign = 'left';
     }
 
     // Draw player area border
@@ -859,6 +985,9 @@
         ctx.fillText(`SCORE: ${score}`, 10, lineHeight);
         ctx.fillText(`LIVES: ${lives}`, 10, lineHeight * 2);
         ctx.fillText(`LEVEL: ${level}`, 10, lineHeight * 3);
+        ctx.textAlign = 'right';
+        ctx.fillText(`HI: ${Math.max(highScore, score)}`, CANVAS_WIDTH - 10, lineHeight);
+        ctx.textAlign = 'left';
     }
 
     // Draw menu
@@ -929,29 +1058,29 @@
         ctx.fillText(`Score: ${score}`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2);
         ctx.fillText(`Level: ${level}`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 40);
 
+        ctx.font = `${smallSize}px Arial`;
+        ctx.fillStyle = newHighScore ? '#ffff00' : '#aaaaaa';
+        ctx.fillText(newHighScore ? 'NEW HIGH SCORE!' : `High Score: ${highScore}`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 72);
+
         ctx.font = `bold ${smallSize}px Arial`;
         ctx.fillStyle = '#00ff00';
-        ctx.fillText('TAP TO RESTART', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 100);
-    }
-
-    // Game loop
-    function gameLoop() {
-        update();
-        draw();
-
-        if (gameState === 'playing' || gameState === 'levelComplete') {
-            animationId = requestAnimationFrame(gameLoop);
-        }
+        ctx.fillText('TAP TO RESTART', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 110);
     }
 
     // Input handling
     const keys = {};
 
     function handleKeyDown(e) {
-        // Prevent default scroll behavior for arrow keys and space at all times
+        if (!isGameVisible() || isHelpOpen()) return;
+        // Prevent default scroll behavior for arrow keys and space while the game is shown
         if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === ' ') {
             e.preventDefault();
             e.stopPropagation();
+        }
+
+        if (paused) {
+            resumeGame();
+            return;
         }
 
         keys[e.key.toLowerCase()] = true;
@@ -967,10 +1096,7 @@
             level = 1;
             initGame();
         } else if (gameState === 'gameOver' && e.code === 'Space') {
-            score = 0;
-            lives = 3;
-            level = 1;
-            gameState = 'menu';
+            resetToMenu();
             draw();
         }
     }
@@ -993,48 +1119,58 @@
         // Show fullscreen game section
         document.getElementById('centipedeGame').style.display = 'flex';
 
+        if (launchPending) return; // double-tap guard
+        launchPending = true;
+
         // Double RAF for layout to settle
         requestAnimationFrame(() => {
             requestAnimationFrame(() => {
+                launchPending = false;
+                if (!isGameVisible()) return;
+
                 // Initialize canvas
                 gameCanvas = document.getElementById('centipedeCanvas');
-                ctx = gameCanvas.getContext('2d');
 
-                // Resize canvas to fit wrapper
+                // Resize canvas to fit wrapper (HiDPI)
                 resizeCanvas();
 
                 // Reset game state
-                player = null;
-                gameState = 'menu';
+                resetToMenu();
+                highScore = ArcadeCommon.highScore(HIGH_SCORE_KEY, 0).best;
                 draw();
 
-                // Event listeners
+                // Event listeners (named - safe to re-add)
                 document.addEventListener('keydown', handleKeyDown, { passive: false });
                 document.addEventListener('keyup', handleKeyUp);
-                window.addEventListener('resize', resizeCanvas);
+                window.addEventListener('resize', handleResize);
+                if (!unregisterHidden) unregisterHidden = ArcadeCommon.onHidden(handleHidden);
 
-                // Setup mobile controls
+                // Setup mobile controls (bound once)
                 setupHTMLControls();
+                startLoop();
             });
         });
     };
 
     // Setup HTML button controls
     function setupHTMLControls() {
+        if (controlsBound) return; // static HTML elements: bind only once
+        controlsBound = true;
         const canvas = gameCanvas;
 
-        // Canvas click/touch to start/restart
+        // Canvas click/touch to start/restart/resume
         const handleCanvasClick = () => {
+            if (paused) {
+                resumeGame();
+                return;
+            }
             if (gameState === 'menu') {
                 score = 0;
                 lives = 3;
                 level = 1;
                 initGame();
             } else if (gameState === 'gameOver') {
-                score = 0;
-                lives = 3;
-                level = 1;
-                gameState = 'menu';
+                resetToMenu();
                 draw();
             }
         };
@@ -1050,10 +1186,10 @@
             const btn = document.getElementById(id);
             if (!btn) return;
 
-            btn.addEventListener('touchstart', (e) => { e.preventDefault(); keys[keyName] = true; }, { passive: false });
+            btn.addEventListener('touchstart', (e) => { e.preventDefault(); if (paused) { resumeGame(); return; } keys[keyName] = true; }, { passive: false });
             btn.addEventListener('touchend', (e) => { e.preventDefault(); keys[keyName] = false; }, { passive: false });
             btn.addEventListener('touchcancel', () => { keys[keyName] = false; });
-            btn.addEventListener('mousedown', (e) => { e.preventDefault(); keys[keyName] = true; });
+            btn.addEventListener('mousedown', (e) => { e.preventDefault(); if (paused) { resumeGame(); return; } keys[keyName] = true; });
             btn.addEventListener('mouseup', () => { keys[keyName] = false; });
             btn.addEventListener('mouseleave', () => { keys[keyName] = false; });
         }
@@ -1069,15 +1205,8 @@
         const btnNew = document.getElementById('centipedeBtnNew');
         if (btnNew) {
             btnNew.addEventListener('click', () => {
-                score = 0;
-                lives = 3;
-                level = 1;
-                player = null;
-                gameState = 'menu';
-                if (animationId) {
-                    cancelAnimationFrame(animationId);
-                    animationId = null;
-                }
+                // Clears pending level transition, saves high score, back to menu
+                resetToMenu();
                 draw();
             });
         }
@@ -1085,14 +1214,14 @@
 
     // Exit to menu
     window.exitCentipedeToMenu = function() {
-        if (animationId) {
-            cancelAnimationFrame(animationId);
-            animationId = null;
-        }
+        if (loop) loop.stop();
+        resetToMenu(); // saves high score, clears pending level transition
+        clearKeys();
 
         document.removeEventListener('keydown', handleKeyDown, { passive: false });
         document.removeEventListener('keyup', handleKeyUp);
-        window.removeEventListener('resize', resizeCanvas);
+        window.removeEventListener('resize', handleResize);
+        if (unregisterHidden) { unregisterHidden(); unregisterHidden = null; }
 
         document.getElementById('centipedeGame').style.display = 'none';
         document.getElementById('arcadeMenu').style.display = 'block';

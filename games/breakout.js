@@ -71,9 +71,18 @@
         keys: { left: false, right: false },
         mouseX: 0,
         useMouseControl: false,
-        animationId: null,
-        doublePointsUntil: 0
+        loop: null,
+        doublePointsUntil: 0, // game-time (seconds) when 2x points ends; 0 = inactive
+        gameTime: 0,          // seconds of unpaused play, drives timed power-ups
+        transitionTimer: 0,   // steps left in the level-transition freeze
+        best: 0
     };
+
+    const HIGH_SCORE_KEY = 'breakoutHighScore';
+    const STEP = 1 / 60;
+    let unregisterHidden = null;
+    let mobileControlsBound = false;
+    let messageTimer = null;
 
     // Initialize game
     function initGame() {
@@ -81,14 +90,67 @@
         if (!canvas) return;
 
         gameState.canvas = canvas;
-        gameState.ctx = canvas.getContext('2d');
 
         // Dynamic canvas sizing based on wrapper
         resizeCanvas();
 
         resetGame();
-        setupEventListeners();
-        gameLoop();
+        startLoop();
+    }
+
+    function startLoop() {
+        if (gameState.loop) gameState.loop.stop();
+        // Fixed 60Hz simulation: ball/paddle speeds are per-step values
+        gameState.loop = window.ArcadeCommon.fixedStep(updateGame, renderGame);
+        gameState.loop.start();
+    }
+
+    function stopLoop() {
+        if (gameState.loop) {
+            gameState.loop.stop();
+            gameState.loop = null;
+        }
+    }
+
+    // Re-fit after rotation / window resize, keeping the game in progress
+    function onResize() {
+        requestAnimationFrame(() => {
+            if (!gameState.canvas) return;
+            const oldW = CANVAS_WIDTH;
+            const oldH = CANVAS_HEIGHT;
+            resizeCanvas();
+            const sx = CANVAS_WIDTH / oldW;
+            const sy = CANVAS_HEIGHT / oldH;
+            if (!isFinite(sx) || !isFinite(sy)) return;
+
+            layoutBricks();
+            const p = gameState.paddle;
+            p.x = Math.max(0, Math.min(CANVAS_WIDTH - p.width, p.x * sx));
+            p.y = CANVAS_HEIGHT - 40;
+            const allBalls = [gameState.ball].concat(gameState.balls);
+            for (const b of allBalls) {
+                b.x *= sx;
+                b.y *= sy;
+            }
+            if (!gameState.ball.launched) {
+                gameState.ball.y = p.y - BALL_RADIUS - 5;
+            }
+            for (const pu of gameState.powerups) {
+                pu.x *= sx;
+                pu.y *= sy;
+            }
+            renderGame();
+        });
+    }
+
+    // Position bricks from their row/col (used on create and on resize)
+    function layoutBricks() {
+        for (const brick of gameState.bricks) {
+            brick.x = BRICK_OFFSET_LEFT + brick.col * (BRICK_WIDTH + BRICK_PADDING);
+            brick.y = BRICK_OFFSET_TOP + brick.row * (BRICK_HEIGHT + BRICK_PADDING);
+            brick.width = BRICK_WIDTH;
+            brick.height = BRICK_HEIGHT;
+        }
     }
 
     // Resize canvas to fit wrapper while maintaining aspect ratio
@@ -109,8 +171,8 @@
         CANVAS_WIDTH = wrapperWidth;
         CANVAS_HEIGHT = wrapperHeight;
 
-        gameState.canvas.width = CANVAS_WIDTH;
-        gameState.canvas.height = CANVAS_HEIGHT;
+        // HiDPI backing store (dpr capped at 2); drawing stays in CSS pixels
+        gameState.ctx = window.ArcadeCommon.setupHiDPICanvas(gameState.canvas, CANVAS_WIDTH, CANVAS_HEIGHT);
 
         // Calculate scale factor based on original 800x600
         scaleFactor = Math.min(CANVAS_WIDTH / 800, CANVAS_HEIGHT / 600);
@@ -143,10 +205,20 @@
         gameState.level = 1;
         gameState.gameOver = false;
         gameState.won = false;
+        gameState.best = window.ArcadeCommon.highScore(HIGH_SCORE_KEY, 0).best;
         resetLevel();
     }
 
     function resetLevel() {
+        // Clear transition state, extra balls, falling power-ups and timed effects
+        gameState.transitionTimer = 0;
+        gameState.balls = [];
+        gameState.powerups = [];
+        gameState.doublePointsUntil = 0;
+        gameState.gameTime = 0;
+        gameState.paddle.wideUntil = 0;
+        gameState.paddle.width = PADDLE_WIDTH;
+
         // Reset paddle
         gameState.paddle.x = (CANVAS_WIDTH - PADDLE_WIDTH) / 2;
         gameState.paddle.y = CANVAS_HEIGHT - 40;
@@ -174,6 +246,8 @@
             for (let col = 0; col < BRICK_COLS; col++) {
                 const brickInfo = BRICK_COLORS[row];
                 gameState.bricks.push({
+                    row: row,
+                    col: col,
                     x: BRICK_OFFSET_LEFT + col * (BRICK_WIDTH + BRICK_PADDING),
                     y: BRICK_OFFSET_TOP + row * (BRICK_HEIGHT + BRICK_PADDING),
                     width: BRICK_WIDTH,
@@ -195,51 +269,62 @@
         }
     }
 
-    function setupEventListeners() {
-        // Keyboard controls
-        document.addEventListener('keydown', (e) => {
-            // Prevent default scrolling for arrow keys and space
-            if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' '].includes(e.key)) {
-                e.preventDefault();
-            }
+    // Keyboard (named handlers, added on launch and removed on exit)
+    function handleKeyDown(e) {
+        if (document.hidden) return;
+        // Only swallow keys the game uses; never block space etc. elsewhere in the app
+        if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' '].includes(e.key)) {
+            e.preventDefault();
+        }
 
-            if (e.key === 'ArrowLeft') {
-                gameState.keys.left = true;
-                gameState.useMouseControl = false;
-            }
-            if (e.key === 'ArrowRight') {
-                gameState.keys.right = true;
-                gameState.useMouseControl = false;
-            }
-            if (e.key === ' ' && !gameState.ball.launched && !gameState.gameOver) {
-                launchBall();
-            }
-            if (e.key === 'p' || e.key === 'P') {
-                togglePause();
-            }
-        });
+        if (e.key === 'ArrowLeft') {
+            gameState.keys.left = true;
+            gameState.useMouseControl = false;
+        }
+        if (e.key === 'ArrowRight') {
+            gameState.keys.right = true;
+            gameState.useMouseControl = false;
+        }
+        if (e.key === ' ' && !e.repeat) {
+            if (gameState.paused) resumeGame();
+            else if (!gameState.ball.launched && !gameState.gameOver) launchBall();
+        }
+        if ((e.key === 'p' || e.key === 'P') && !e.repeat) {
+            togglePause();
+        }
+    }
 
-        document.addEventListener('keyup', (e) => {
-            if (e.key === 'ArrowLeft') gameState.keys.left = false;
-            if (e.key === 'ArrowRight') gameState.keys.right = false;
-        });
+    function handleKeyUp(e) {
+        if (e.key === 'ArrowLeft') gameState.keys.left = false;
+        if (e.key === 'ArrowRight') gameState.keys.right = false;
+    }
 
-        // Mouse controls
-        gameState.canvas.addEventListener('mousemove', (e) => {
-            const rect = gameState.canvas.getBoundingClientRect();
-            gameState.mouseX = e.clientX - rect.left;
-            gameState.useMouseControl = true;
-        });
+    function handleMouseMove(e) {
+        const rect = gameState.canvas.getBoundingClientRect();
+        gameState.mouseX = e.clientX - rect.left;
+        gameState.useMouseControl = true;
+    }
 
-        gameState.canvas.addEventListener('click', () => {
-            if (!gameState.ball.launched && !gameState.gameOver) {
-                launchBall();
-            }
-        });
+    function handleCanvasClick() {
+        if (gameState.paused) {
+            resumeGame();
+        } else if (!gameState.ball.launched && !gameState.gameOver) {
+            launchBall();
+        }
     }
 
     // Setup mobile touch controls
     function setupMobileControls() {
+        // Buttons are static HTML; bind once so handlers don't stack across launches
+        if (mobileControlsBound) return;
+        mobileControlsBound = true;
+
+        const canvas = document.getElementById('breakoutCanvas');
+        if (canvas) {
+            canvas.addEventListener('mousemove', handleMouseMove);
+            canvas.addEventListener('click', handleCanvasClick);
+        }
+
         const btnLeft = document.getElementById('breakoutBtnLeft');
         const btnRight = document.getElementById('breakoutBtnRight');
         const btnLaunch = document.getElementById('breakoutBtnLaunch');
@@ -299,20 +384,17 @@
         if (btnLaunch) {
             btnLaunch.addEventListener('touchstart', (e) => {
                 e.preventDefault();
-                if (!gameState.ball.launched && !gameState.gameOver) {
-                    launchBall();
-                }
+                handleCanvasClick();
             }, { passive: false });
             btnLaunch.addEventListener('click', (e) => {
                 e.preventDefault();
-                if (!gameState.ball.launched && !gameState.gameOver) {
-                    launchBall();
-                }
+                handleCanvasClick();
             });
         }
     }
 
     function launchBall() {
+        if (gameState.transitionTimer > 0) return;
         const levelConfig = LEVELS[gameState.level - 1];
         const speed = levelConfig.ballSpeed;
 
@@ -324,17 +406,44 @@
     }
 
     function togglePause() {
-        if (!gameState.gameOver && gameState.ball.launched) {
-            gameState.paused = !gameState.paused;
-        }
+        if (gameState.paused) resumeGame();
+        else if (!gameState.gameOver && gameState.ball.launched) pauseGame();
+    }
+
+    function pauseGame() {
+        if (gameState.gameOver) return;
+        gameState.paused = true;
+        gameState.keys.left = false;
+        gameState.keys.right = false;
+    }
+
+    function resumeGame() {
+        gameState.paused = false;
+    }
+
+    function isHelpOpen() {
+        const help = document.getElementById('breakoutHelpModal');
+        return !!help && help.style.display === 'flex';
     }
 
     function updateGame() {
-        if (gameState.gameOver || gameState.paused) return;
+        if (gameState.gameOver || gameState.paused || isHelpOpen()) return;
+
+        // Level transition: freeze play until the next level is laid out
+        if (gameState.transitionTimer > 0) {
+            gameState.transitionTimer--;
+            if (gameState.transitionTimer === 0) {
+                showMessage(`Level ${gameState.level}!`, 1500);
+                resetLevel();
+            }
+            return;
+        }
+
+        gameState.gameTime += STEP;
 
         // Update paddle
         if (gameState.useMouseControl) {
-            gameState.paddle.x = gameState.mouseX - PADDLE_WIDTH / 2;
+            gameState.paddle.x = gameState.mouseX - gameState.paddle.width / 2;
         } else {
             if (gameState.keys.left) gameState.paddle.dx = -PADDLE_SPEED;
             else if (gameState.keys.right) gameState.paddle.dx = PADDLE_SPEED;
@@ -344,13 +453,13 @@
 
         // Paddle boundaries
         if (gameState.paddle.x < 0) gameState.paddle.x = 0;
-        if (gameState.paddle.x + PADDLE_WIDTH > CANVAS_WIDTH) {
-            gameState.paddle.x = CANVAS_WIDTH - PADDLE_WIDTH;
+        if (gameState.paddle.x + gameState.paddle.width > CANVAS_WIDTH) {
+            gameState.paddle.x = CANVAS_WIDTH - gameState.paddle.width;
         }
 
         // Ball follows paddle if not launched
         if (!gameState.ball.launched) {
-            gameState.ball.x = gameState.paddle.x + PADDLE_WIDTH / 2;
+            gameState.ball.x = gameState.paddle.x + gameState.paddle.width / 2;
             return;
         }
 
@@ -369,6 +478,7 @@
                 break; // Stop moving if we hit a brick
             }
         }
+        if (gameState.transitionTimer > 0) return; // last brick cleared
 
         // Wall collision (left and right)
         if (gameState.ball.x - BALL_RADIUS < 0 || gameState.ball.x + BALL_RADIUS > CANVAS_WIDTH) {
@@ -388,13 +498,13 @@
         if (gameState.ball.y + BALL_RADIUS > gameState.paddle.y &&
             gameState.ball.y - BALL_RADIUS < gameState.paddle.y + gameState.paddle.height &&
             gameState.ball.x > gameState.paddle.x &&
-            gameState.ball.x < gameState.paddle.x + PADDLE_WIDTH) {
+            gameState.ball.x < gameState.paddle.x + gameState.paddle.width) {
 
             // Bounce ball
             gameState.ball.dy = -Math.abs(gameState.ball.dy);
 
             // Add english based on where ball hits paddle
-            const hitPos = (gameState.ball.x - gameState.paddle.x) / PADDLE_WIDTH;
+            const hitPos = (gameState.ball.x - gameState.paddle.x) / gameState.paddle.width;
             const angle = (hitPos - 0.5) * 120; // -60 to 60 degrees
             const speed = Math.sqrt(gameState.ball.dx ** 2 + gameState.ball.dy ** 2);
             gameState.ball.dx = speed * Math.sin(angle * Math.PI / 180);
@@ -437,6 +547,7 @@
                     break;
                 }
             }
+            if (gameState.transitionTimer > 0) return; // last brick cleared
 
             // Wall collision
             if (ball.x - BALL_RADIUS < 0 || ball.x + BALL_RADIUS > CANVAS_WIDTH) {
@@ -491,8 +602,8 @@
             }
         }
 
-        // Update timed power-ups
-        const now = Date.now();
+        // Update timed power-ups (game time, so they don't expire while paused)
+        const now = gameState.gameTime;
         if (gameState.doublePointsUntil > 0 && now > gameState.doublePointsUntil) {
             gameState.doublePointsUntil = 0;
         }
@@ -605,10 +716,10 @@
                 radius: BALL_RADIUS
             });
         } else if (powerup.name === 'doublepoints') {
-            gameState.doublePointsUntil = Date.now() + 10000; // 10 seconds
+            gameState.doublePointsUntil = gameState.gameTime + 10; // 10 seconds
         } else if (powerup.name === 'widepaddle') {
             gameState.paddle.width = PADDLE_WIDTH * 1.5;
-            gameState.paddle.wideUntil = Date.now() + 10000; // 10 seconds
+            gameState.paddle.wideUntil = gameState.gameTime + 10; // 10 seconds
         } else if (powerup.name === 'extralife') {
             gameState.lives++;
         }
@@ -627,13 +738,20 @@
     function levelComplete() {
         if (gameState.level < LEVELS.length) {
             gameState.level++;
-            setTimeout(() => {
-                showMessage(`Level ${gameState.level}!`, 1500);
-                resetLevel();
-            }, 500);
+            // 0.5s freeze (in game steps, so pause/exit/restart can't fire it late)
+            gameState.transitionTimer = 30;
+            gameState.balls = [];
+            gameState.powerups = [];
         } else {
             winGame();
         }
+    }
+
+    function recordHighScore() {
+        const hs = window.ArcadeCommon.highScore(HIGH_SCORE_KEY, gameState.score);
+        gameState.best = hs.best;
+        const msg = document.getElementById('breakoutGameOverMessage');
+        if (msg) msg.textContent += hs.isNew ? ' 🏆 New high score!' : ' Best: ' + hs.best;
     }
 
     function gameOver() {
@@ -645,6 +763,7 @@
         document.getElementById('breakoutGameOverTitle').textContent = 'GAME OVER';
         document.getElementById('breakoutGameOverTitle').style.color = '#f87171';
         document.getElementById('breakoutGameOverMessage').textContent = 'Better luck next time!';
+        recordHighScore();
     }
 
     function winGame() {
@@ -656,6 +775,7 @@
         document.getElementById('breakoutGameOverTitle').textContent = 'YOU WIN!';
         document.getElementById('breakoutGameOverTitle').style.color = '#4ade80';
         document.getElementById('breakoutGameOverMessage').textContent = 'Congratulations! You beat all levels!';
+        recordHighScore();
     }
 
     function showMessage(text, duration) {
@@ -663,7 +783,9 @@
         if (msgEl) {
             msgEl.textContent = text;
             msgEl.style.display = 'block';
-            setTimeout(() => {
+            if (messageTimer) clearTimeout(messageTimer);
+            messageTimer = setTimeout(() => {
+                messageTimer = null;
                 msgEl.style.display = 'none';
             }, duration);
         }
@@ -758,7 +880,7 @@
         }
 
         // Draw launch hint
-        if (!gameState.ball.launched && !gameState.gameOver) {
+        if (!gameState.ball.launched && !gameState.gameOver && gameState.transitionTimer === 0) {
             ctx.fillStyle = 'rgba(243, 156, 18, 0.9)';
             const launchFontSize = Math.max(14, Math.min(22, CANVAS_WIDTH / 20));
             ctx.font = `bold ${launchFontSize}px Arial`;
@@ -783,7 +905,7 @@
             ctx.shadowBlur = 0;
             ctx.fillStyle = '#9ca3af';
             ctx.font = `${pauseFontSize * 0.4}px Arial`;
-            ctx.fillText('Tap PAUSE or press P', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + pauseFontSize * 0.7);
+            ctx.fillText('Tap to resume', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + pauseFontSize * 0.7);
         }
     }
 
@@ -793,17 +915,20 @@
         document.getElementById('breakoutLevel').textContent = gameState.level;
     }
 
-    function gameLoop() {
-        updateGame();
-        renderGame();
-        gameState.animationId = requestAnimationFrame(gameLoop);
-    }
-
     // Export functions to window
     window.launchBreakout = function() {
         if (typeof hideAllMenus === 'function') hideAllMenus();
         const gameEl = document.getElementById('breakoutGame');
         gameEl.style.display = 'flex';
+
+        document.removeEventListener('keydown', handleKeyDown);
+        document.removeEventListener('keyup', handleKeyUp);
+        document.addEventListener('keydown', handleKeyDown);
+        document.addEventListener('keyup', handleKeyUp);
+        window.addEventListener('resize', onResize);
+        window.addEventListener('orientationchange', onResize);
+        if (unregisterHidden) unregisterHidden();
+        unregisterHidden = window.ArcadeCommon.onHidden(pauseGame);
 
         // Use double requestAnimationFrame to ensure DOM layout is fully computed
         requestAnimationFrame(() => {
@@ -815,10 +940,26 @@
     };
 
     window.exitBreakout = function() {
-        if (gameState.animationId) {
-            cancelAnimationFrame(gameState.animationId);
-            gameState.animationId = null;
+        stopLoop();
+        gameState.transitionTimer = 0;
+        gameState.keys.left = false;
+        gameState.keys.right = false;
+        document.removeEventListener('keydown', handleKeyDown);
+        document.removeEventListener('keyup', handleKeyUp);
+        window.removeEventListener('resize', onResize);
+        window.removeEventListener('orientationchange', onResize);
+        if (unregisterHidden) {
+            unregisterHidden();
+            unregisterHidden = null;
         }
+        if (messageTimer) {
+            clearTimeout(messageTimer);
+            messageTimer = null;
+        }
+        const msgEl = document.getElementById('breakoutMessage');
+        if (msgEl) msgEl.style.display = 'none';
+        const help = document.getElementById('breakoutHelpModal');
+        if (help) help.style.display = 'none';
         document.getElementById('breakoutGame').style.display = 'none';
         document.getElementById('breakoutGameOverScreen').style.display = 'none';
         document.getElementById('arcadeMenu').style.display = 'block';

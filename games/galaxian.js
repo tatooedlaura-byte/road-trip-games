@@ -56,17 +56,92 @@
         const currentRatio = w / h;
 
         if (currentRatio > targetRatio) {
-            CANVAS_HEIGHT = h;
-            CANVAS_WIDTH = h * targetRatio;
+            CANVAS_HEIGHT = Math.floor(h);
+            CANVAS_WIDTH = Math.floor(h * targetRatio);
         } else {
-            CANVAS_WIDTH = w;
-            CANVAS_HEIGHT = w / targetRatio;
+            CANVAS_WIDTH = Math.floor(w);
+            CANVAS_HEIGHT = Math.floor(w / targetRatio);
         }
 
-        gameState.canvas.width = CANVAS_WIDTH;
-        gameState.canvas.height = CANVAS_HEIGHT;
+        // HiDPI backing store; all game coordinates stay in CSS pixels
+        gameState.ctx = ArcadeCommon.setupHiDPICanvas(gameState.canvas, CANVAS_WIDTH, CANVAS_HEIGHT);
 
+        const oldScale = scaleFactor;
         scaleFactor = CANVAS_WIDTH / BASE_WIDTH;
+        return oldScale > 0 ? scaleFactor / oldScale : 1;
+    }
+
+    // Window resize / rotation mid-game: rescale every stored position so the
+    // world keeps its layout, then re-clamp the player onto the screen.
+    function handleResize() {
+        if (!isGameVisible() || !gameState.canvas) return;
+        const ratio = resizeCanvas();
+        if (ratio && ratio !== 1) {
+            const scaleXY = (o) => { if (o) { o.x *= ratio; o.y *= ratio; } };
+            scaleXY(gameState.player);
+            if (gameState.bullet) { scaleXY(gameState.bullet); gameState.bullet.speed *= ratio; }
+            gameState.enemyBullets.forEach(b => { scaleXY(b); b.speed *= ratio; });
+            gameState.enemies.forEach(e => {
+                scaleXY(e);
+                e.homeX *= ratio; e.homeY *= ratio;
+                e.diveStartX *= ratio; e.diveStartY *= ratio;
+                e.diveTargetX *= ratio;
+            });
+            gameState.formationOffsetX *= ratio;
+        }
+        if (gameState.player) {
+            const p = gameState.player;
+            p.x = Math.max(10 * scaleFactor, Math.min(CANVAS_WIDTH - p.width - 10 * scaleFactor, p.x));
+            p.y = CANVAS_HEIGHT - 60 * scaleFactor;
+        }
+        draw();
+    }
+
+    const HIGH_SCORE_KEY = 'galaxianHighScore';
+    let loop = null;               // ArcadeCommon.fixedStep instance
+    let unregisterHidden = null;
+    let controlsBound = false;     // touch/canvas listeners are bound once (static HTML)
+    let launchPending = false;     // guards double-tap launch before RAF fires
+
+    function isGameVisible() {
+        const el = document.getElementById('galaxianGame');
+        return !!el && el.style.display !== 'none' && el.style.display !== '';
+    }
+
+    function isHelpOpen() {
+        const el = document.getElementById('galaxianHelp');
+        return !!el && el.style.display === 'flex';
+    }
+
+    function clearKeys() {
+        gameState.keys = {};
+    }
+
+    function pauseGame() {
+        if (gameState.gameOver) return;
+        gameState.paused = true;
+        clearKeys();
+    }
+
+    function resumeGame() {
+        gameState.paused = false;
+    }
+
+    function handleHidden() {
+        if (isGameVisible()) pauseGame();
+    }
+
+    function saveHighScore() {
+        const r = ArcadeCommon.highScore(HIGH_SCORE_KEY, gameState.score);
+        gameState.highScore = r.best;
+        return r;
+    }
+
+    // Difficulty scaling by level
+    function getMaxDivers() { return Math.min(2 + Math.floor((gameState.level - 1) / 2), 6); }
+    function getDiveChance() { return Math.min(0.0002 * (1 + 0.3 * (gameState.level - 1)), 0.0012); }
+    function getLevelEnemyBulletSpeed() {
+        return getEnemyBulletSpeed() * Math.min(1 + 0.08 * (gameState.level - 1), 1.8);
     }
 
     // Enemy types with colors and point values
@@ -100,7 +175,9 @@
         respawnTimer: 0,
         invincible: false,
         invincibilityTimer: 0,
-        blinkTimer: 0
+        blinkTimer: 0,
+        highScore: 0,
+        newHighScore: false
     };
 
     // Player object
@@ -280,7 +357,7 @@
 
                 // Random chance to start diving (limited by max diving enemies)
                 const divingCount = gameState.enemies.filter(e => e.alive && e.diving).length;
-                if (divingCount < 2 && Math.random() < 0.0002) {
+                if (divingCount < getMaxDivers() && Math.random() < getDiveChance()) {
                     this.startDive();
                 }
             }
@@ -323,7 +400,7 @@
             const bullet = new EnemyBullet(
                 this.x + this.width / 2 - getBulletWidth() / 2,
                 this.y + this.height,
-                getEnemyBulletSpeed()
+                getLevelEnemyBulletSpeed()
             );
             gameState.enemyBullets.push(bullet);
         }
@@ -343,13 +420,13 @@
         }
 
         gameState.canvas = canvas;
-        gameState.ctx = canvas.getContext('2d');
 
         resizeCanvas();
 
         resetGame();
         setupControls();
-        gameLoop();
+        if (!loop) loop = ArcadeCommon.fixedStep(update, draw);
+        loop.start(); // idempotent - never runs two loops
     }
 
     function resetGame() {
@@ -375,6 +452,9 @@
         gameState.invincible = false;
         gameState.invincibilityTimer = 0;
         gameState.blinkTimer = 0;
+        gameState.paused = false;
+        gameState.newHighScore = false;
+        gameState.highScore = ArcadeCommon.highScore(HIGH_SCORE_KEY, 0).best;
 
         // Create starfield
         gameState.stars = [];
@@ -414,23 +494,35 @@
         }
     }
 
+    // Named keyboard handlers: added on launch, removed on exit, ignored when hidden
+    function handleKeyDown(e) {
+        if (!isGameVisible() || isHelpOpen()) return;
+        const tag = e.target && e.target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+
+        if (e.key === ' ' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+            e.preventDefault();
+        }
+
+        if (gameState.paused) {
+            resumeGame();
+            return;
+        }
+
+        gameState.keys[e.key] = true;
+
+        if (e.key === 'r' && gameState.gameOver) {
+            resetGame();
+        }
+    }
+
+    function handleKeyUp(e) {
+        gameState.keys[e.key] = false;
+    }
+
     function setupControls() {
-        // Keyboard controls
-        document.addEventListener('keydown', (e) => {
-            gameState.keys[e.key] = true;
-
-            if (e.key === ' ') {
-                e.preventDefault();
-            }
-
-            if (e.key === 'r' && gameState.gameOver) {
-                resetGame();
-            }
-        });
-
-        document.addEventListener('keyup', (e) => {
-            gameState.keys[e.key] = false;
-        });
+        document.addEventListener('keydown', handleKeyDown);
+        document.addEventListener('keyup', handleKeyUp);
     }
 
     function shoot() {
@@ -524,6 +616,8 @@
 
         if (gameState.lives <= 0) {
             gameState.gameOver = true;
+            const r = saveHighScore();
+            gameState.newHighScore = r.isNew && gameState.score > 0;
         } else {
             // Set up respawn
             gameState.respawning = true;
@@ -540,8 +634,9 @@
         }
     }
 
+    // Called at a fixed 60Hz by ArcadeCommon.fixedStep (per-step constants assume 60/sec)
     function update() {
-        if (gameState.gameOver || gameState.paused) return;
+        if (gameState.gameOver || gameState.paused || isHelpOpen()) return;
 
         // Handle respawning
         if (gameState.respawning) {
@@ -633,7 +728,22 @@
 
         if (gameState.gameOver) {
             drawGameOver(ctx);
+        } else if (gameState.paused) {
+            drawPaused(ctx);
         }
+    }
+
+    function drawPaused(ctx) {
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+        ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+        const titleSize = Math.max(20, 32 * scaleFactor);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.textAlign = 'center';
+        ctx.font = `bold ${titleSize}px monospace`;
+        ctx.fillText('PAUSED', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 10 * scaleFactor);
+        ctx.font = `${Math.max(14, 18 * scaleFactor)}px monospace`;
+        ctx.fillText('Tap to resume', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 24 * scaleFactor);
+        ctx.textAlign = 'left';
     }
 
     function drawUI(ctx) {
@@ -643,10 +753,11 @@
         ctx.fillText(`Score: ${gameState.score}`, 10 * scaleFactor, 20 * scaleFactor);
         ctx.fillText(`Lives: ${gameState.lives}`, 10 * scaleFactor, 40 * scaleFactor);
         ctx.fillText(`Level: ${gameState.level}`, CANVAS_WIDTH - 90 * scaleFactor, 20 * scaleFactor);
+        ctx.fillText(`Hi: ${Math.max(gameState.highScore, gameState.score)}`, CANVAS_WIDTH - 90 * scaleFactor, 40 * scaleFactor);
     }
 
     function drawGameOver(ctx) {
-        const boxHeight = 160 * scaleFactor;
+        const boxHeight = 200 * scaleFactor;
         ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
         ctx.fillRect(0, CANVAS_HEIGHT / 2 - boxHeight / 2, CANVAS_WIDTH, boxHeight);
 
@@ -660,6 +771,10 @@
         ctx.fillStyle = '#FFFFFF';
         ctx.font = `${scoreSize}px monospace`;
         ctx.fillText(`Final Score: ${gameState.score}`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2);
+        ctx.font = `${Math.max(12, 14 * scaleFactor)}px monospace`;
+        ctx.fillStyle = gameState.newHighScore ? '#FFFF00' : '#AAAAAA';
+        ctx.fillText(gameState.newHighScore ? 'NEW HIGH SCORE!' : `High Score: ${gameState.highScore}`,
+            CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 90 * scaleFactor);
 
         // Restart button (scaled)
         const btnWidth = 160 * scaleFactor;
@@ -674,12 +789,6 @@
         ctx.textAlign = 'left';
     }
 
-    function gameLoop() {
-        update();
-        draw();
-        gameState.animationId = requestAnimationFrame(gameLoop);
-    }
-
     // Setup mobile touch controls
     function setupMobileControls() {
         const canvas = gameState.canvas;
@@ -687,13 +796,22 @@
         const btnRight = document.getElementById('galaxianBtnRight');
         const btnFire = document.getElementById('galaxianBtnFire');
 
-        // Add canvas click/touch for restart button
+        if (controlsBound) return; // static HTML elements: bind only once
+        controlsBound = true;
+
+        // Add canvas click/touch for restart button / resume
         const handleCanvasClick = (e) => {
+            if (gameState.paused && !gameState.gameOver) {
+                if (e.type === 'touchstart') e.preventDefault();
+                resumeGame();
+                return;
+            }
             if (!gameState.gameOver) return;
 
             const rect = canvas.getBoundingClientRect();
-            const scaleX = canvas.width / rect.width;
-            const scaleY = canvas.height / rect.height;
+            // Canvas is HiDPI: game coordinates are CSS pixels
+            const scaleX = CANVAS_WIDTH / rect.width;
+            const scaleY = CANVAS_HEIGHT / rect.height;
 
             let clientX, clientY;
             if (e.type.includes('touch')) {
@@ -715,36 +833,37 @@
 
             if (x >= buttonX && x <= buttonX + btnWidth &&
                 y >= buttonY && y <= buttonY + btnHeight) {
+                if (e.type === 'touchstart') e.preventDefault(); // avoid duplicate synthetic click
                 resetGame();
             }
         };
 
         canvas.addEventListener('click', handleCanvasClick);
-        canvas.addEventListener('touchstart', handleCanvasClick);
+        canvas.addEventListener('touchstart', handleCanvasClick, { passive: false });
 
         if (btnLeft) {
-            btnLeft.addEventListener('touchstart', (e) => { e.preventDefault(); gameState.keys['ArrowLeft'] = true; }, { passive: false });
+            btnLeft.addEventListener('touchstart', (e) => { e.preventDefault(); if (gameState.paused) { resumeGame(); return; } gameState.keys['ArrowLeft'] = true; }, { passive: false });
             btnLeft.addEventListener('touchend', (e) => { e.preventDefault(); gameState.keys['ArrowLeft'] = false; }, { passive: false });
             btnLeft.addEventListener('touchcancel', () => { gameState.keys['ArrowLeft'] = false; });
-            btnLeft.addEventListener('mousedown', (e) => { e.preventDefault(); gameState.keys['ArrowLeft'] = true; });
+            btnLeft.addEventListener('mousedown', (e) => { e.preventDefault(); if (gameState.paused) { resumeGame(); return; } gameState.keys['ArrowLeft'] = true; });
             btnLeft.addEventListener('mouseup', () => { gameState.keys['ArrowLeft'] = false; });
             btnLeft.addEventListener('mouseleave', () => { gameState.keys['ArrowLeft'] = false; });
         }
 
         if (btnRight) {
-            btnRight.addEventListener('touchstart', (e) => { e.preventDefault(); gameState.keys['ArrowRight'] = true; }, { passive: false });
+            btnRight.addEventListener('touchstart', (e) => { e.preventDefault(); if (gameState.paused) { resumeGame(); return; } gameState.keys['ArrowRight'] = true; }, { passive: false });
             btnRight.addEventListener('touchend', (e) => { e.preventDefault(); gameState.keys['ArrowRight'] = false; }, { passive: false });
             btnRight.addEventListener('touchcancel', () => { gameState.keys['ArrowRight'] = false; });
-            btnRight.addEventListener('mousedown', (e) => { e.preventDefault(); gameState.keys['ArrowRight'] = true; });
+            btnRight.addEventListener('mousedown', (e) => { e.preventDefault(); if (gameState.paused) { resumeGame(); return; } gameState.keys['ArrowRight'] = true; });
             btnRight.addEventListener('mouseup', () => { gameState.keys['ArrowRight'] = false; });
             btnRight.addEventListener('mouseleave', () => { gameState.keys['ArrowRight'] = false; });
         }
 
         if (btnFire) {
-            btnFire.addEventListener('touchstart', (e) => { e.preventDefault(); gameState.keys[' '] = true; }, { passive: false });
+            btnFire.addEventListener('touchstart', (e) => { e.preventDefault(); if (gameState.paused) { resumeGame(); return; } gameState.keys[' '] = true; }, { passive: false });
             btnFire.addEventListener('touchend', (e) => { e.preventDefault(); gameState.keys[' '] = false; }, { passive: false });
             btnFire.addEventListener('touchcancel', () => { gameState.keys[' '] = false; });
-            btnFire.addEventListener('mousedown', (e) => { e.preventDefault(); gameState.keys[' '] = true; });
+            btnFire.addEventListener('mousedown', (e) => { e.preventDefault(); if (gameState.paused) { resumeGame(); return; } gameState.keys[' '] = true; });
             btnFire.addEventListener('mouseup', () => { gameState.keys[' '] = false; });
             btnFire.addEventListener('mouseleave', () => { gameState.keys[' '] = false; });
         }
@@ -755,29 +874,43 @@
         if (typeof hideAllMenus === 'function') hideAllMenus();
         document.getElementById('galaxianGame').style.display = 'flex';
 
+        if (launchPending) return; // double-tap guard
+        launchPending = true;
+
         // Double RAF for layout to settle
         requestAnimationFrame(() => {
             requestAnimationFrame(() => {
+                launchPending = false;
+                if (!isGameVisible()) return; // exited before layout settled
+                if (loop && loop.running()) {
+                    // Already running (repeat launch) - just refit the canvas
+                    handleResize();
+                    return;
+                }
                 initGame();
                 setupMobileControls();
-                window.addEventListener('resize', resizeCanvas);
+                window.addEventListener('resize', handleResize);
+                if (!unregisterHidden) unregisterHidden = ArcadeCommon.onHidden(handleHidden);
             });
         });
     };
 
     // Exit to menu
     window.exitGalaxian = function() {
-        if (gameState.animationId) {
-            cancelAnimationFrame(gameState.animationId);
-            gameState.animationId = null;
-        }
-        window.removeEventListener('resize', resizeCanvas);
+        if (loop) loop.stop();
+        if (!gameState.gameOver && gameState.score > 0) saveHighScore();
+        clearKeys();
+        document.removeEventListener('keydown', handleKeyDown);
+        document.removeEventListener('keyup', handleKeyUp);
+        window.removeEventListener('resize', handleResize);
+        if (unregisterHidden) { unregisterHidden(); unregisterHidden = null; }
         document.getElementById('galaxianGame').style.display = 'none';
         document.getElementById('arcadeMenu').style.display = 'block';
     };
 
     // Restart game (for HTML button)
     window.galaxianRestart = function() {
+        if (!gameState.gameOver && gameState.score > 0) saveHighScore();
         resetGame();
     };
 

@@ -13,6 +13,14 @@
     const ROWS = 13;
 
     // Resize canvas to fill wrapper
+    function onResize() {
+        // orientationchange fires before the new layout applies
+        requestAnimationFrame(() => {
+            resizeCanvas();
+            if (gameState.ctx) renderGame();
+        });
+    }
+
     function resizeCanvas() {
         const wrapper = document.getElementById('froggerCanvasWrapper');
         if (!wrapper || !gameState.canvas) return;
@@ -34,12 +42,15 @@
         CANVAS_WIDTH = TILE_SIZE * COLS;
         CANVAS_HEIGHT = TILE_SIZE * ROWS;
 
-        gameState.canvas.width = CANVAS_WIDTH;
-        gameState.canvas.height = CANVAS_HEIGHT;
+        // HiDPI backing store (dpr capped at 2); drawing stays in CSS pixels
+        gameState.ctx = window.ArcadeCommon.setupHiDPICanvas(gameState.canvas, CANVAS_WIDTH, CANVAS_HEIGHT);
 
         // Scale factor for text and other elements
         scaleFactor = TILE_SIZE / 40; // 40 was original tile size
     }
+
+    const HIGH_SCORE_KEY = 'froggerHighScore';
+    let unregisterHidden = null;
 
     // Lane configuration
     const ROAD_LANES = [7, 8, 9, 10, 11]; // Rows with vehicles
@@ -86,8 +97,9 @@
         keys: { up: false, down: false, left: false, right: false },
         moveQueued: null,
         targetLog: null, // Track log frog is jumping to
-        animationId: null,
-        timerInterval: null,
+        loop: null,
+        paused: false,
+        best: 0,
         specialItems: [], // Lady frog, flies
         crocodiles: [] // Crocodile positions on logs
     };
@@ -101,9 +113,21 @@
         gameState.ctx = canvas.getContext('2d');
 
         resetGame();
-        setupEventListeners();
-        startTimer();
-        gameLoop();
+        startLoop();
+    }
+
+    function startLoop() {
+        if (gameState.loop) gameState.loop.stop();
+        // Fixed 60Hz simulation: all per-step speeds below assume 60 steps/second
+        gameState.loop = window.ArcadeCommon.fixedStep(updateGame, renderGame);
+        gameState.loop.start();
+    }
+
+    function stopLoop() {
+        if (gameState.loop) {
+            gameState.loop.stop();
+            gameState.loop = null;
+        }
     }
 
     function resetGame() {
@@ -114,6 +138,11 @@
         gameState.won = false;
         gameState.homesOccupied = [false, false, false, false, false, false];
         gameState.frogsHome = 0;
+        gameState.timeMax = 60;
+        gameState.paused = false;
+        gameState.best = window.ArcadeCommon.highScore(HIGH_SCORE_KEY, 0).best;
+        const goScreen = document.getElementById('froggerGameOverScreen');
+        if (goScreen) goScreen.style.display = 'none';
         resetLevel();
     }
 
@@ -229,67 +258,56 @@
         }
     }
 
-    // Setup controls
-    function setupEventListeners() {
-        document.addEventListener('keydown', (e) => {
-            if (gameState.gameOver) return;
+    // Keyboard controls (named so they can be removed on exit)
+    const KEY_DIRS = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' };
 
-            if (e.key === 'ArrowUp' && !gameState.keys.up) {
-                e.preventDefault(); // Prevent page scroll
-                gameState.keys.up = true;
-                queueMove('up');
-            }
-            if (e.key === 'ArrowDown' && !gameState.keys.down) {
-                e.preventDefault(); // Prevent page scroll
-                gameState.keys.down = true;
-                queueMove('down');
-            }
-            if (e.key === 'ArrowLeft' && !gameState.keys.left) {
-                e.preventDefault(); // Prevent page scroll
-                gameState.keys.left = true;
-                queueMove('left');
-            }
-            if (e.key === 'ArrowRight' && !gameState.keys.right) {
-                e.preventDefault(); // Prevent page scroll
-                gameState.keys.right = true;
-                queueMove('right');
-            }
-        });
+    function handleKeyDown(e) {
+        if (document.hidden) return;
+        const dir = KEY_DIRS[e.key];
+        if (dir) e.preventDefault(); // Prevent page scroll
+        if (e.key === 'p' || e.key === 'P') {
+            if (!e.repeat) togglePause();
+            return;
+        }
+        if (!dir || gameState.gameOver) return;
+        if (gameState.paused) {
+            resumeGame();
+            return;
+        }
+        if (!gameState.keys[dir]) {
+            gameState.keys[dir] = true;
+            queueMove(dir);
+        }
+    }
 
-        document.addEventListener('keyup', (e) => {
-            if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                gameState.keys.up = false;
-            }
-            if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                gameState.keys.down = false;
-            }
-            if (e.key === 'ArrowLeft') {
-                e.preventDefault();
-                gameState.keys.left = false;
-            }
-            if (e.key === 'ArrowRight') {
-                e.preventDefault();
-                gameState.keys.right = false;
-            }
-        });
+    function handleKeyUp(e) {
+        const dir = KEY_DIRS[e.key];
+        if (dir) {
+            e.preventDefault();
+            gameState.keys[dir] = false;
+        }
     }
 
     // Setup mobile touch controls
+    let mobileControlsBound = false;
     function setupMobileControls() {
+        // Buttons live in static HTML, so bind once (re-binding each launch stacked handlers)
+        if (mobileControlsBound) return;
+        mobileControlsBound = true;
+
         function setupButton(id, direction) {
             const btn = document.getElementById(id);
             if (!btn) return;
 
             btn.addEventListener('touchstart', (e) => {
                 e.preventDefault();
-                if (!gameState.gameOver) queueMove(direction);
+                pressDirection(direction);
             }, { passive: false });
 
+            // touchstart's preventDefault suppresses the emulated click, so this is mouse only
             btn.addEventListener('click', (e) => {
                 e.preventDefault();
-                if (!gameState.gameOver) queueMove(direction);
+                pressDirection(direction);
             });
         }
 
@@ -302,11 +320,61 @@
         const btnNew = document.getElementById('froggerBtnNew');
         if (btnNew) {
             btnNew.addEventListener('click', () => {
-                document.getElementById('froggerGameOverScreen').style.display = 'none';
                 resetGame();
-                startTimer();
             });
         }
+
+        // Tapping the pause overlay resumes
+        const overlay = getPauseOverlay();
+        if (overlay) overlay.addEventListener('click', resumeGame);
+    }
+
+    function pressDirection(direction) {
+        if (gameState.gameOver) return;
+        if (gameState.paused) {
+            resumeGame();
+            return;
+        }
+        queueMove(direction);
+    }
+
+    // ---- Pause (visibility / P key) ----
+    function getPauseOverlay() {
+        let overlay = document.getElementById('froggerPauseOverlay');
+        if (!overlay) {
+            const section = document.getElementById('froggerGame');
+            if (!section) return null;
+            overlay = document.createElement('div');
+            overlay.id = 'froggerPauseOverlay';
+            overlay.style.cssText = 'display: none; position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.75); z-index: 90; flex-direction: column; align-items: center; justify-content: center; color: white; text-align: center; -webkit-user-select: none;';
+            overlay.innerHTML = '<div style="font-size: 2rem; font-weight: bold; color: #fbbf24;">PAUSED</div><div style="font-size: 1rem; margin-top: 0.5rem;">Tap to resume</div>';
+            section.appendChild(overlay);
+        }
+        return overlay;
+    }
+
+    function pauseGame() {
+        if (gameState.gameOver) return;
+        gameState.paused = true;
+        gameState.keys = { up: false, down: false, left: false, right: false };
+        const overlay = getPauseOverlay();
+        if (overlay) overlay.style.display = 'flex';
+    }
+
+    function resumeGame() {
+        gameState.paused = false;
+        const overlay = getPauseOverlay();
+        if (overlay) overlay.style.display = 'none';
+    }
+
+    function togglePause() {
+        if (gameState.paused) resumeGame();
+        else pauseGame();
+    }
+
+    function isHelpOpen() {
+        const help = document.getElementById('froggerHelp');
+        return !!help && help.style.display === 'flex';
     }
 
     // Queue a movement
@@ -363,33 +431,18 @@
         }
     }
 
-    // Start timer
-    function startTimer() {
-        if (gameState.timerInterval) {
-            clearInterval(gameState.timerInterval);
-        }
-
-        gameState.timerInterval = setInterval(() => {
-            if (!gameState.gameOver && !gameState.frog.moving) {
-                gameState.timeLeft -= 0.5;
-
-                if (gameState.timeLeft <= 0) {
-                    loseLife();
-                }
-            }
-        }, 500);
-    }
-
-    function stopTimer() {
-        if (gameState.timerInterval) {
-            clearInterval(gameState.timerInterval);
-            gameState.timerInterval = null;
-        }
-    }
-
     // Update game state
-    function updateGame() {
-        if (gameState.gameOver) return;
+    function updateGame(dt) {
+        if (gameState.gameOver || gameState.paused || isHelpOpen()) return;
+
+        // Countdown runs on game time, so it stops while paused/hidden/help is open
+        if (!gameState.frog.moving) {
+            gameState.timeLeft -= dt;
+            if (gameState.timeLeft <= 0) {
+                loseLife();
+                if (gameState.gameOver) return;
+            }
+        }
 
         // Process queued movement
         processMove();
@@ -409,7 +462,7 @@
                 gameState.frog.targetLog = null;
 
                 // Check for collisions/events after move completes
-                checkFrogPosition();
+                if (checkFrogPosition()) return;
             }
         }
 
@@ -445,6 +498,9 @@
                 }
             }
         }
+
+        // Cars hit the frog whenever they overlap it, not only when it lands
+        if (checkVehicleCollision()) return;
 
         // Update crocodiles
         for (let croc of gameState.crocodiles) {
@@ -484,7 +540,37 @@
         updateDisplay();
     }
 
-    // Check frog position for collisions and events
+    // Vehicle collision against the frog's current lane/column
+    function checkVehicleCollision() {
+        const { row, col } = gameState.frog;
+        if (!ROAD_LANES.includes(row)) return false;
+        const frogLeft = col + 0.1;
+        const frogRight = col + 0.9;
+        for (let vehicle of gameState.vehicles) {
+            if (vehicle.row === row) {
+                const vehLeft = vehicle.col;
+                const vehRight = vehicle.col + vehicle.type.width;
+                if (frogRight > vehLeft && frogLeft < vehRight) {
+                    loseLife();
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Collect any special item (fly in a home, lady frog on a log) at the frog's spot
+    function collectItems(row, col) {
+        for (let i = gameState.specialItems.length - 1; i >= 0; i--) {
+            const item = gameState.specialItems[i];
+            if (item.row === row && Math.abs(item.col - col) < 0.8) {
+                gameState.score += item.points;
+                gameState.specialItems.splice(i, 1);
+            }
+        }
+    }
+
+    // Check frog position after a hop. Returns true if the frog died or was reset.
     function checkFrogPosition() {
         const { row, col } = gameState.frog;
 
@@ -498,47 +584,26 @@
                     break;
                 }
             }
-            if (homeIndex !== -1) {
-                if (gameState.homesOccupied[homeIndex]) {
-                    // Home already occupied
-                    loseLife();
-                } else {
-                    // Success! Frog reached home
-                    frogHome(homeIndex);
-                }
-                return;
+            if (homeIndex !== -1 && !gameState.homesOccupied[homeIndex]) {
+                // Grab the fly bonus if one is sitting in this home
+                collectItems(row, HOME_POSITIONS[homeIndex]);
+                frogHome(homeIndex);
             } else {
-                // Jumped into wall/bank at top
+                // Home already occupied, or jumped into the wall/bank at top
                 loseLife();
-                return;
             }
+            return true;
         }
 
-        // Check vehicle collision
-        if (ROAD_LANES.includes(row)) {
-            for (let vehicle of gameState.vehicles) {
-                if (vehicle.row === row) {
-                    const frogLeft = col;
-                    const frogRight = col + 1;
-                    const vehLeft = vehicle.col;
-                    const vehRight = vehicle.col + vehicle.type.width;
-
-                    if (frogRight > vehLeft && frogLeft < vehRight) {
-                        loseLife();
-                        return;
-                    }
-                }
-            }
-        }
+        if (checkVehicleCollision()) return true;
 
         // Check water - must be on log/turtle
         if (WATER_LANES.includes(row)) {
             const standingOn = getWaterObstacleAt(row, col);
 
             if (!standingOn || (standingOn.isTurtle && standingOn.diving)) {
-                // Fell in water or turtle is diving
                 loseLife();
-                return;
+                return true;
             }
 
             // Check if standing on crocodile mouth
@@ -547,20 +612,14 @@
                     const mouthCol = standingOn.col + standingOn.width - 1;
                     if (Math.abs(col - mouthCol) < 0.5) {
                         loseLife();
-                        return;
+                        return true;
                     }
                 }
             }
         }
 
-        // Check special item collection
-        for (let i = gameState.specialItems.length - 1; i >= 0; i--) {
-            const item = gameState.specialItems[i];
-            if (item.row === row && Math.abs(item.col - col) < 0.8) {
-                gameState.score += item.points;
-                gameState.specialItems.splice(i, 1);
-            }
-        }
+        collectItems(row, col);
+        return false;
     }
 
     // Get water obstacle at position (with tolerance for float positions)
@@ -630,9 +689,21 @@
     // Game over
     function gameOver() {
         gameState.gameOver = true;
-        stopTimer();
+        const hs = window.ArcadeCommon.highScore(HIGH_SCORE_KEY, gameState.score);
+        gameState.best = hs.best;
         document.getElementById('froggerGameOverScreen').style.display = 'flex';
-        document.getElementById('froggerFinalScore').textContent = gameState.score;
+        const finalEl = document.getElementById('froggerFinalScore');
+        finalEl.textContent = gameState.score;
+
+        // Best-score line (created next to the final score)
+        let bestEl = document.getElementById('froggerBestScore');
+        if (!bestEl && finalEl.parentNode && finalEl.parentNode.parentNode) {
+            bestEl = document.createElement('p');
+            bestEl.id = 'froggerBestScore';
+            bestEl.style.cssText = 'margin: 0 0 0.75rem; font-size: 1rem; color: #fbbf24;';
+            finalEl.parentNode.parentNode.insertBefore(bestEl, finalEl.parentNode.nextSibling);
+        }
+        if (bestEl) bestEl.textContent = hs.isNew ? '🏆 New high score!' : 'Best: ' + hs.best;
     }
 
     // Update display
@@ -783,47 +854,54 @@
         ctx.fillText('🐸', frogX + TILE_SIZE / 2, frogY + TILE_SIZE / 2);
     }
 
-    // Game loop
-    function gameLoop() {
-        updateGame();
-        renderGame();
-        gameState.animationId = requestAnimationFrame(gameLoop);
-    }
-
     // Export functions to window
     window.launchFrogger = function() {
         if (typeof hideAllMenus === 'function') hideAllMenus();
 
         // Show fullscreen game section
         document.getElementById('froggerGame').style.display = 'flex';
+        gameState.canvas = document.getElementById('froggerCanvas');
+
+        document.removeEventListener('keydown', handleKeyDown);
+        document.removeEventListener('keyup', handleKeyUp);
+        document.addEventListener('keydown', handleKeyDown);
+        document.addEventListener('keyup', handleKeyUp);
+        window.addEventListener('resize', onResize);
+        window.addEventListener('orientationchange', onResize);
+        if (unregisterHidden) unregisterHidden();
+        unregisterHidden = window.ArcadeCommon.onHidden(pauseGame);
 
         // Double RAF for layout to settle
         requestAnimationFrame(() => {
             requestAnimationFrame(() => {
-                initGame();
                 resizeCanvas();
+                initGame();
                 setupMobileControls();
                 applyHandPreference();
-                window.addEventListener('resize', resizeCanvas);
             });
         });
     };
 
     window.exitFrogger = function() {
-        if (gameState.animationId) {
-            cancelAnimationFrame(gameState.animationId);
-            gameState.animationId = null;
+        stopLoop();
+        resumeGame();
+        document.removeEventListener('keydown', handleKeyDown);
+        document.removeEventListener('keyup', handleKeyUp);
+        window.removeEventListener('resize', onResize);
+        window.removeEventListener('orientationchange', onResize);
+        if (unregisterHidden) {
+            unregisterHidden();
+            unregisterHidden = null;
         }
-        stopTimer();
-        window.removeEventListener('resize', resizeCanvas);
+        gameState.keys = { up: false, down: false, left: false, right: false };
+        const help = document.getElementById('froggerHelp');
+        if (help) help.style.display = 'none';
         document.getElementById('froggerGame').style.display = 'none';
         document.getElementById('arcadeMenu').style.display = 'block';
     };
 
     window.froggerRestart = function() {
-        document.getElementById('froggerGameOverScreen').style.display = 'none';
         resetGame();
-        startTimer();
     };
 
     // Toggle D-pad between left and right side
